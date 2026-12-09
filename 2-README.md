@@ -1,0 +1,207 @@
+# zen-bot
+
+ur5e drawing japanese zen sand art (*karesansui*), cursive calligraphy, hearts, spirals, and keyboard wasd jogging from a mac over ethernet.
+
+works completely in **manual + local mode** — so even if someone locked automatic mode / remote control behind a password u don't know, this still works fine using the **External Control** URCap. zero external pip packages needed on mac (just python stdlib). on windows, double-click `setup.bat` and it installs the one thing windows is missing for you.
+
+---
+
+## what's in here
+
+- `sand_art.py` — main terminal cli (calibrate 2 corners + z height, jog, ascii preview, draw shapes, write cursive, auto return home)
+- `sand_patterns.py` — 15 sand art patterns + aspect-ratio-safe 2-corner rectangle mapper + smooth blend-safe waypoint builder
+- `cursive_font.py` — continuous-stroke cursive calligraphy generator (`a-z`, `A-Z`, `0-9`, punctuation, multiline wrap)
+- `sand_bridge.py` — firewall-friendly `/usr/bin/python3` tcp server (`50002` + `50003`) with a 16-slot urscript ring buffer so curves don't stutter or throw `C204A6`
+- `ur5e_wasd.py` + `extctrl_bridge.py` — standalone keyboard wasd + wrist rotation jogger (tkinter gui if ur python has tk 8.6+, otherwise `--cli`)
+- `wasd_rtde.script` — backup urscript if u ever want `--mode rtde` without External Control
+
+---
+
+## windows quickstart (one click)
+
+running this on a windows laptop instead of a mac:
+
+1. **double-click `setup.bat`** in this folder. it finds python (or installs python 3.12 for you), then installs `windows-curses` - the only package the code needs, since windows python doesn't ship the `curses` terminal library. safe to double-click again if anything was half-finished.
+2. **plug the ur5e into the laptop's ethernet port** and put the laptop on the robot's subnet:
+   - open **Control Panel → Network and Sharing Center → Change adapter settings**
+   - right-click the ethernet adapter → **Properties** → **Internet Protocol Version 4 (TCP/IPv4)** → **Properties**
+   - pick **Use the following IP address**: IP `192.168.1.100`, subnet mask `255.255.255.0` (keep it on the same subnet as the robot ip shown on the pendant under **Settings → System → Network**, e.g. `192.168.1.103`)
+   - sanity check: open **Command Prompt** and `ping 192.168.1.103`
+3. **do the one-time teach pendant setup** in [section 2](#2-teach-pendant-setup-one-time) below - same steps on any laptop.
+4. **run it** from this folder in Command Prompt or PowerShell:
+   ```bat
+   py -3 sand_art.py
+   ```
+   (if `py` isn't found, use `python sand_art.py`. want to test without the robot first? `py -3 sand_art.py --dry-run`)
+5. the **first time it runs, windows defender firewall pops up** asking about python - click **Allow access** (private networks is enough) so the robot can reach ports `50002`/`50003`. that's the windows version of the mac firewall note in section 3.
+
+everything else (calibrate, preview, draw, jog, wasd) works exactly like the mac steps below. for the wasd keyboard gui (`ur5e_wasd.py`), tkinter comes with the python.org installer - if the gui won't open, use `py -3 ur5e_wasd.py --cli`.
+
+---
+
+## 1. plug it in (mac + ur5e ethernet)
+
+ur5e plugged straight into mac via usb-c to ethernet adapter. ur5e usually has a static ip (mine is `192.168.1.103`).
+
+1. check ur robot ip on the teach pendant: **Settings → System → Network** (e.g. `192.168.1.103`, mask `255.255.255.0`).
+2. put your mac's usb ethernet adapter on the same subnet (replace interface name if yours isn't `USB 10/100/1000 LAN`, check with `networksetup -listallhardwareports`):
+   ```zsh
+   sudo networksetup -setmanual "USB 10/100/1000 LAN" 192.168.1.100 255.255.255.0
+   ```
+3. sanity check: `ping 192.168.1.103` should reply in <1 ms.
+
+---
+
+## 2. teach pendant setup (one time)
+
+1. if you see `C207A0: Fieldbus input disconnected`, go to **Installation → Fieldbus** and disable unused stuff (`EtherNet/IP`, `PROFINET`, `MODBUS`).
+2. go to **Installation → URCaps → External Control**:
+   - **Host IP:** `192.168.1.100` (your mac)
+   - **Custom port:** `50002` (default)
+3. on the **Program** tab, add **URCaps → External Control** to an empty program.
+4. make sure speed slider at bottom is at `100%` (manual mode already caps physical speed safely).
+
+---
+
+## 3. run the sand art cli
+
+**important:** always start the python script on your mac *before* hitting Play on the pendant, otherwise the pendant says `Connection refused` on `50002`.
+
+```zsh
+python3 sand_art.py
+# or custom robot ip:
+python3 sand_art.py --ip 192.168.1.103
+# or test everything offline without a robot:
+python3 sand_art.py --dry-run
+```
+
+then on the teach pendant: tap **Stop (■)** (if paused) → **Play (▶)**.  
+in the terminal `status` should now say `50002=SENT | 50003=CONNECTED`.
+
+*(why does it spawn `/usr/bin/python3` for `sand_bridge.py`? macOS firewall lets apple's `/usr/bin/python3` accept incoming connections on port 50002/50003, while homebrew/uv python gets silently blocked. handled automatically.)*
+
+---
+
+## 4. calibrate your sand tray (lazy 2-corner setup)
+
+u only need **2 opposite corners** since it's a rectangle (`BL` = bottom-left, `TR` = top-right).
+
+```text
+sand> calibrate
+```
+it gives a menu so u can edit just Corner 1, just Corner 2, both, or Z/lift/margin anytime:
+- `[1]` edit Corner 1 (BL) — press `Enter` to capture live TCP, `'j'` to jog there, or type `x y z` in mm
+- `[2]` edit Corner 2 (TR)
+- `[a]` do both + Z settings in one go
+- `[z]` set draw Z height, travel lift height (how high it lifts between strokes), and edge safety margin
+
+or do single tweaks right from the prompt:
+```text
+sand> set-corner 1          # re-capture or jog corner 1
+sand> set-corner 2          # re-capture or jog corner 2
+sand> set-z jog             # jog down until stylus touches sand, press Enter
+sand> set-z here            # lock draw Z to wherever the stylus is right now
+sand> set-z auto            # follow corner Z plane instead of fixed Z
+sand> set-z-offset -2       # dig 2mm deeper (or +2 to go higher)
+sand> set-lift jog          # jog up to safe travel height, press Enter
+sand> set-lift 15           # or just set +15mm clearance
+sand> set-margin 10         # stay 10mm away from tray walls
+sand> set-speed 50 90       # draw 50 mm/s, travel 90 mm/s
+sand> board                 # print current corners, dimensions, z, home
+```
+
+### home position (auto-return after drawing)
+```text
+sand> set-home jog          # jog to where u want the arm parked, press Enter
+# or: set-home here | set-home clear
+sand> auto-home on          # automatically lifts clear and returns home when done
+sand> home                  # go home manually anytime
+```
+
+### built-in jog controls (`jog` or `'j'` in calibration)
+defaults to **STEP mode** (`2.0 mm` per tap) so u don't smash into the sand tray:
+- `W` / `S` : `+X` / `-X`
+- `A` / `D` : `+Y` / `-Y`
+- `Q` / `E` : `+Z` / `-Z` (up / down)
+- `+` / `-` : change step size (`0.5`, `1`, `2`, `5`, `15 mm`) or speed in hold mode
+- `M` : toggle **STEP** vs **HOLD** mode
+- `Space` : stop right now
+- `Enter` : capture pose & return
+- `Esc` : exit jog without capturing
+
+---
+
+## 5. draw stuff & cursive calligraphy
+
+### preview first (ascii/braille right in your terminal, zero motion)
+```text
+sand> list
+sand> preview zen
+sand> preview heart
+sand> preview write Hello World
+```
+
+### draw a pattern
+```text
+sand> draw zen          # japanese karesansui garden (waves around stone islands)
+sand> draw spiral       # unbroken archimedean spiral
+sand> draw lotus        # lotus mandala
+sand> draw ripples      # 3 water-drop ripple centers
+sand> draw waves        # flowing parallel sine waves
+sand> draw spirograph   # hypotrochoid weave
+sand> draw heart        # nested cursive hearts
+sand> draw circles      # concentric zen circles
+sand> draw star         # ringed 5-point star
+sand> draw infinity     # nested infinity loops
+sand> draw flower       # 6-petal sakura blossom
+sand> draw sun          # sun + beams
+sand> draw butterfly    # parametric butterfly
+sand> draw hilbert      # unbroken space-filling labyrinth
+sand> draw rake         # combs the whole tray flat to erase & start over
+```
+you can also draw custom normalized `[0..1]` stroke json files (`[[[u0, v0], [u1, v1], ...], ...]`):
+```text
+sand> draw file:my_art.json
+```
+
+### write cursive calligraphy
+```text
+sand> write
+Enter cursive text (use \n for new line): Zen Life
+Add underline flourish? (y/N): y
+```
+or one-liner:
+```text
+sand> write Hello World
+```
+- draws each word in one continuous cursive stroke, lifts for `i`/`j` dots and `t`/`f`/`x` crossbars, preserves 1:1 aspect ratio, and auto-wraps lines.
+- press **`Ctrl+C`** anytime while drawing to abort immediately (`stopl(1.5)`).
+
+### orientation / mirrored fix
+it auto-picks a right-handed basis from your 2 corners so text isn't mirrored. if you rotate the tray or stand on another side of the table:
+```text
+sand> rotate 90         # 0, 90, 180, 270
+sand> mirror on         # on / off
+```
+
+---
+
+## 6. standalone wasd keyboard controller (`ur5e_wasd.py`)
+
+if u just want full 6-dof manual keyboard driving (including wrist orientation `U/O/I/K/J/L`, base/tool frame toggle `T`, hold/step toggle `M`):
+
+```zsh
+python3 ur5e_wasd.py --cli
+# or with python 3.12+ that has tkinter 8.6 for instant KeyPress/KeyRelease gui:
+/path/to/python3.12 ur5e_wasd.py
+```
+*(note: macOS system python 3.9's tk 8.5 crashes on newer macOS, so use `--cli` or python 3.12+ tk 8.6. also close `ur5e_wasd.py` with `ESC` before running `sand_art.py` since both use port `50002/50003` — or run `reconnect` inside `sand_art.py` after closing it.)*
+
+---
+
+## troubleshooting
+
+- **`Connection refused` on `192.168.1.100:50002`:** start `sand_art.py` first, wait for `listen=YES`, then hit **Stop → Play** on the pendant.
+- **Port `50002` busy:** `ur5e_wasd.py` is still open. close it (`ESC`), then run `reconnect` in `sand_art.py`.
+- **`C207A0: Fieldbus input disconnected`:** disable unused EtherNet/IP / PROFINET / MODBUS in **Installation → Fieldbus** on the pendant.
+- **`C204A6: Blending failed`:** already mitigated via the 16-waypoint urscript ring buffer + chord resampling + `acc >= 1.0`. if u manually lowered `accel_mps2` in `board_config.json`, bump it back to `0.8`+.
