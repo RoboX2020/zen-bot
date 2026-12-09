@@ -243,7 +243,7 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
         in_freedrive = False
       end
       moving_vel = True
-      speedl([lx, ly, lz, lrx, lry, lrz], 0.45, 0.08)
+      speedl([lx, ly, lz, lrx, lry, lrz], 0.30, 0.08)
     elif (do_free):
       if (moving_vel):
         stopl(0.9)

@@ -373,11 +373,11 @@ def default_config() -> dict:
         "z_offset_m": 0.0,       # fine offset relative to surface / z_fixed
         "z_lift_m": 0.025,       # 25mm travel lift above sand
         "margin_m": 0.015,       # 15mm inside tray walls
-        "draw_speed_mps": 0.050,
-        "travel_speed_mps": 0.090,
-        "accel_mps2": 0.45,
-        "blend_m": 0.005,
-        "curve_step_m": 0.008,
+        "draw_speed_mps": sp.GOOD_DRAW_SPEED_MPS,
+        "travel_speed_mps": sp.GOOD_TRAVEL_SPEED_MPS,
+        "accel_mps2": sp.GOOD_ACCEL_MPS2,
+        "blend_m": sp.GOOD_BLEND_M,
+        "curve_step_m": sp.GOOD_CURVE_STEP_M,
         "orientation": None,     # [rx, ry, rz] captured from corners
         "rotate_deg": 0,         # 0, 90, 180, 270 rotation on the board
         "mirror": False,         # True to flip horizontally if needed
@@ -393,6 +393,12 @@ def load_config() -> dict:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             loaded = json.load(f)
         cfg.update(loaded)
+    # Hardcode the tuned smooth motion profile so every startup glides smoothly without tuning
+    cfg["draw_speed_mps"] = sp.GOOD_DRAW_SPEED_MPS
+    cfg["travel_speed_mps"] = sp.GOOD_TRAVEL_SPEED_MPS
+    cfg["accel_mps2"] = sp.GOOD_ACCEL_MPS2
+    cfg["blend_m"] = sp.GOOD_BLEND_M
+    cfg["curve_step_m"] = sp.GOOD_CURVE_STEP_M
     # Keep strictly 2 opposite corners (bl, tr)
     raw_c = cfg.get("corners", {})
     cfg["corners"] = {
@@ -1186,13 +1192,18 @@ def cmd_goto(robot: SandRobot, cfg: dict, target: str) -> None:
     orient = cfg.get("orientation") or cfg["corners"]["bl"][3:6]
     rx, ry, rz = float(orient[0]), float(orient[1]), float(orient[2])
     tv = float(cfg["travel_speed_mps"])
-    acc = float(cfg["accel_mps2"])
+    acc = max(0.15, float(cfg["accel_mps2"]))
 
-    safe_z = max(cur[2], xyz[2] + lift)
-    wps = [
-        [cur[0], cur[1], safe_z, rx, ry, rz, tv, acc, 0.0],
-        [xyz[0], xyz[1], xyz[2] + lift, rx, ry, rz, tv, acc, 0.0],
-    ]
+    safe_z = max(float(cur[2]), float(xyz[2]) + lift)
+    wps: List[List[float]] = []
+    lift_pt = (float(cur[0]), float(cur[1]), safe_z)
+    goal_pt = (float(xyz[0]), float(xyz[1]), float(xyz[2]) + lift)
+    d_lift = safe_z - float(cur[2])
+    d_across = sp.dist3d(lift_pt, goal_pt)
+    if d_lift > 0.001:
+        r_lift = min(0.008, 0.4 * min(d_lift, d_across)) if d_across > 0.005 else 0.0
+        wps.append([lift_pt[0], lift_pt[1], lift_pt[2], rx, ry, rz, tv, acc, r_lift])
+    wps.append([goal_pt[0], goal_pt[1], goal_pt[2], rx, ry, rz, tv, acc, 0.0])
     print(f"Moving safely above {target.upper()} ({xyz[0]*1000:+.1f}, {xyz[1]*1000:+.1f}, {(xyz[2]+lift)*1000:+.1f} mm)...")
     robot.enqueue_waypoints(wps)
     if not robot.dry_run:

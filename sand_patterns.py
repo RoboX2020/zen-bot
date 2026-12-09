@@ -12,6 +12,13 @@ Point2D = Tuple[float, float]
 Stroke2D = List[Point2D]
 Point3D = Tuple[float, float, float]
 
+# Hardcoded smooth UR5e motion profile (tested for gentle, stutter-free sand art)
+GOOD_DRAW_SPEED_MPS = 0.045    # 45 mm/s smooth sand drawing speed
+GOOD_TRAVEL_SPEED_MPS = 0.085  # 85 mm/s smooth lift/transit speed
+GOOD_ACCEL_MPS2 = 0.30         # 300 mm/s^2 soft ramp (no mechanical kick)
+GOOD_BLEND_M = 0.006           # 6.0 mm circular blend radius along curves
+GOOD_CURVE_STEP_M = 0.009      # 9.0 mm uniform curve spacing
+
 
 def dist2d(a: Point2D, b: Point2D) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
@@ -703,11 +710,11 @@ def build_ur_waypoints(
     z_fixed_f = float(z_fixed) if z_fixed is not None else None
     z_offset_m = float(config.get("z_offset_m", 0.0))
     z_lift_m = float(config.get("z_lift_m", 0.025))
-    draw_v = float(config.get("draw_speed_mps", 0.05))
-    travel_v = float(config.get("travel_speed_mps", 0.09))
-    acc = max(0.15, float(config.get("accel_mps2", 0.45)))
-    blend_m = max(0.0, float(config.get("blend_m", 0.005)))
-    curve_step_m = max(0.003, float(config.get("curve_step_m", 0.008)))
+    draw_v = float(config.get("draw_speed_mps", GOOD_DRAW_SPEED_MPS))
+    travel_v = float(config.get("travel_speed_mps", GOOD_TRAVEL_SPEED_MPS))
+    acc = max(0.15, float(config.get("accel_mps2", GOOD_ACCEL_MPS2)))
+    blend_m = max(0.0, float(config.get("blend_m", GOOD_BLEND_M)))
+    curve_step_m = max(0.003, float(config.get("curve_step_m", GOOD_CURVE_STEP_M)))
     orient = config.get("orientation") or corners["bl"][3:6]  # type: ignore[index]
     rx, ry, rz = float(orient[0]), float(orient[1]), float(orient[2])
     rot_deg = int(config.get("rotate_deg", 0))
