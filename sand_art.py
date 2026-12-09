@@ -375,8 +375,9 @@ def default_config() -> dict:
         "margin_m": 0.015,       # 15mm inside tray walls
         "draw_speed_mps": 0.050,
         "travel_speed_mps": 0.090,
-        "accel_mps2": 0.80,
-        "blend_m": 0.002,
+        "accel_mps2": 0.45,
+        "blend_m": 0.005,
+        "curve_step_m": 0.008,
         "orientation": None,     # [rx, ry, rz] captured from corners
         "rotate_deg": 0,         # 0, 90, 180, 270 rotation on the board
         "mirror": False,         # True to flip horizontally if needed
@@ -486,11 +487,11 @@ def run_terminal_jog(robot: SandRobot, prompt_label: str = "Jog to position") ->
                                 target_tcp[1] += vec[1] * step_m
                                 target_tcp[2] += vec[2] * step_m
                                 last_step_time = now
-                                step_v = min(0.08, max(0.015, step_m * 6.0))
+                                step_v = min(0.06, max(0.012, step_m * 4.5))
                                 robot.enqueue_waypoints([[
                                     target_tcp[0], target_tcp[1], target_tcp[2],
                                     target_tcp[3], target_tcp[4], target_tcp[5],
-                                    step_v, 0.8, 0.0,
+                                    step_v, 0.35, 0.0,
                                 ]])
                         else:
                             last_seen[k] = now
@@ -645,6 +646,7 @@ def print_board(cfg: dict) -> None:
         print(f"Draw Z           : CORNER PLANE ({min(z_vals)*1000:.2f}..{max(z_vals)*1000:.2f} mm) + offset {cfg['z_offset_m']*1000:+.2f} mm")
     print(f"Lift clearance   : +{cfg['z_lift_m']*1000:.1f} mm above draw Z")
     print(f"Speed / Accel    : draw={cfg['draw_speed_mps']*1000:.0f} mm/s, travel={cfg['travel_speed_mps']*1000:.0f} mm/s, acc={cfg['accel_mps2']*1000:.0f} mm/s²")
+    print(f"Smoothness       : blend={cfg.get('blend_m', 0.005)*1000:.1f} mm, curve_step={cfg.get('curve_step_m', 0.008)*1000:.1f} mm")
     print(f"Orientation      : rotate={rot_deg}°, mirror={'ON' if mirror else 'OFF'}")
     for idx, (k, tag) in enumerate([("bl", "Corner 1 (BL)"), ("tr", "Corner 2 (TR)")], 1):
         c = corners[k]
@@ -1105,25 +1107,26 @@ def cmd_home(robot: SandRobot, cfg: dict) -> bool:
     crx, cry, crz = float(orient[0]), float(orient[1]), float(orient[2])
     hrx, hry, hrz = float(hp[3]), float(hp[4]), float(hp[5])
     tv = float(cfg["travel_speed_mps"])
-    acc = max(0.80, float(cfg["accel_mps2"]))
+    acc = max(0.15, float(cfg["accel_mps2"]))
     safe_z = max(float(cur[2]), _reference_draw_z(cfg) + float(cfg["z_lift_m"]), float(hp[2]))
 
     wps: List[List[float]] = []
     prev = (float(cur[0]), float(cur[1]), float(cur[2]))
-    for p in sp._subdivide_3d(prev, (prev[0], prev[1], safe_z), max_seg_m=0.025):
-        if sp.dist3d(prev, p) > 0.0005:
-            wps.append([p[0], p[1], p[2], crx, cry, crz, tv, acc, 0.0])
-            prev = p
+    up_pt = (prev[0], prev[1], safe_z)
     above_home = (float(hp[0]), float(hp[1]), safe_z)
-    for p in sp._subdivide_3d(prev, above_home, max_seg_m=0.025):
-        if sp.dist3d(prev, p) > 0.0005:
-            wps.append([p[0], p[1], p[2], crx, cry, crz, tv, acc, 0.0])
-            prev = p
     home_xyz = (float(hp[0]), float(hp[1]), float(hp[2]))
-    for p in sp._subdivide_3d(prev, home_xyz, max_seg_m=0.025):
-        wps.append([p[0], p[1], p[2], hrx, hry, hrz, tv, acc, 0.0])
-        prev = p
-    if not wps:
+    d_up = sp.dist3d(prev, up_pt)
+    d_across = sp.dist3d(up_pt, above_home)
+    d_down = sp.dist3d(above_home, home_xyz)
+    if d_up > 0.001:
+        r_up = min(0.008, 0.4 * min(d_up, d_across)) if d_across > 0.005 else 0.0
+        wps.append([up_pt[0], up_pt[1], up_pt[2], crx, cry, crz, tv, acc, r_up])
+        prev = up_pt
+    if d_across > 0.001:
+        r_across = min(0.008, 0.4 * min(d_across, d_down)) if d_down > 0.005 else 0.0
+        wps.append([above_home[0], above_home[1], above_home[2], crx, cry, crz, tv, acc, r_across])
+        prev = above_home
+    if sp.dist3d(prev, home_xyz) > 0.0005 or not wps:
         wps.append([home_xyz[0], home_xyz[1], home_xyz[2], hrx, hry, hrz, tv, acc, 0.0])
 
     print(f"Returning to HOME ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)...")
@@ -1269,16 +1272,9 @@ def cmd_move_position(robot: SandRobot, cfg: dict, raw_name: str, speed_mm_s: Op
     target_xyz = (float(p[0]), float(p[1]), float(p[2]))
     rx, ry, rz = float(p[3]), float(p[4]), float(p[5])
     tv = max(0.005, min(0.22, speed_mm_s / 1000.0)) if speed_mm_s is not None else float(cfg["travel_speed_mps"])
-    acc = max(0.80, float(cfg["accel_mps2"]))
+    acc = max(0.15, float(cfg["accel_mps2"]))
 
-    with robot.lock:
-        cur = robot.tcp_actual
-    prev = (float(cur[0]), float(cur[1]), float(cur[2]))
-    wps: List[List[float]] = []
-    for pt in sp._subdivide_3d(prev, target_xyz, max_seg_m=0.025):
-        wps.append([pt[0], pt[1], pt[2], rx, ry, rz, tv, acc, 0.0])
-    if not wps:
-        wps.append([target_xyz[0], target_xyz[1], target_xyz[2], rx, ry, rz, tv, acc, 0.0])
+    wps = [[target_xyz[0], target_xyz[1], target_xyz[2], rx, ry, rz, tv, acc, 0.0]]
 
     print(f"Moving to '{name}' ({target_xyz[0]*1000:+.1f}, {target_xyz[1]*1000:+.1f}, {target_xyz[2]*1000:+.1f} mm)...")
     if robot.dry_run:
@@ -1645,6 +1641,48 @@ def cmd_handshake(robot: SandRobot) -> bool:
     return cmd_wait_signal(robot, ["wait-signal", "3", "high"])
 
 
+SMOOTH_PRESETS = {
+    "soft": {"accel_mps2": 0.30, "blend_m": 0.006, "curve_step_m": 0.009},
+    "smooth": {"accel_mps2": 0.30, "blend_m": 0.006, "curve_step_m": 0.009},
+    "balanced": {"accel_mps2": 0.45, "blend_m": 0.005, "curve_step_m": 0.008},
+    "crisp": {"accel_mps2": 0.80, "blend_m": 0.003, "curve_step_m": 0.006},
+}
+
+
+def apply_smooth_setting(cfg: dict, mode: str) -> bool:
+    key = mode.strip().lower()
+    preset = SMOOTH_PRESETS.get(key)
+    if preset is None:
+        print("Usage: set-smooth <soft|balanced|crisp>")
+        return False
+    cfg.update(preset)
+    save_config(cfg)
+    print(
+        f"Smoothness '{key}': acc={cfg['accel_mps2']:.2f} m/s², "
+        f"blend={cfg['blend_m']*1000:.1f} mm, curve_step={cfg['curve_step_m']*1000:.1f} mm"
+    )
+    return True
+
+
+def apply_blend_mm(cfg: dict, raw_val: str) -> bool:
+    blend_mm = max(0.0, min(15.0, float(raw_val)))
+    cfg["blend_m"] = blend_mm / 1000.0
+    save_config(cfg)
+    print(f"Blend radius = {cfg['blend_m']*1000:.1f} mm")
+    return True
+
+
+def apply_accel_val(cfg: dict, raw_val: str) -> bool:
+    v = float(raw_val)
+    # Accept either m/s^2 (e.g. 0.4) or mm/s^2 (e.g. 400)
+    if v > 10.0:
+        v /= 1000.0
+    cfg["accel_mps2"] = max(0.15, min(1.50, v))
+    save_config(cfg)
+    print(f"Acceleration = {cfg['accel_mps2']:.2f} m/s² ({cfg['accel_mps2']*1000:.0f} mm/s²)")
+    return True
+
+
 def execute_step(robot: SandRobot, cfg: dict, raw_step: str, auto_confirm: bool = False) -> bool:
     """Execute one drawing/IO/motion command. Returns True if succeeded, False on abort/error."""
     raw = raw_step.strip()
@@ -1704,6 +1742,12 @@ def execute_step(robot: SandRobot, cfg: dict, raw_step: str, auto_confirm: bool 
         save_config(cfg)
         print(f"Speed: draw={cfg['draw_speed_mps']*1000:.0f} mm/s, travel={cfg['travel_speed_mps']*1000:.0f} mm/s")
         return True
+    if op == "set-smooth" and len(parts) == 2:
+        return apply_smooth_setting(cfg, parts[1])
+    if op == "set-blend" and len(parts) == 2:
+        return apply_blend_mm(cfg, parts[1])
+    if op == "set-accel" and len(parts) == 2:
+        return apply_accel_val(cfg, parts[1])
     if op == "set-z-offset" and len(parts) == 2:
         cfg["z_offset_m"] = float(parts[1]) / 1000.0
         save_config(cfg)
@@ -1878,6 +1922,9 @@ COMMAND_SECTIONS = [
             ("set-lift <jog|free|mm>", "", "Set safe travel clearance above sand in mm"),
             ("set-margin <mm>", "", "Safety margin inside tray edges in mm (default 15)"),
             ("set-speed <draw> [travel]", "", "Set draw & travel speeds in mm/s (default 50, 90)"),
+            ("set-smooth <soft|balanced|crisp>", "", "Apply smoothness preset (soft=gentlest curves & accel)"),
+            ("set-blend <mm>", "", "Set curve blend radius in mm (0..15, default 5)"),
+            ("set-accel <m_s2>", "", "Set acceleration in m/s² (0.15..1.5, default 0.45) or mm/s²"),
             ("set-home [jog|free|here|clear]", "", "Set or clear the saved home pose"),
             ("auto-home <on|off>", "", "Toggle automatic return to home after finishing a drawing"),
             ("rotate <0|90|180|270>", "", "Rotate drawing orientation on the tray"),
@@ -2123,6 +2170,15 @@ def main() -> int:
                     cfg["travel_speed_mps"] = max(0.010, min(0.22, float(parts[2]) / 1000.0))
                 save_config(cfg)
                 print(f"Speed: draw={cfg['draw_speed_mps']*1000:.0f} mm/s, travel={cfg['travel_speed_mps']*1000:.0f} mm/s")
+            elif op == "set-smooth":
+                if len(parts) == 2:
+                    apply_smooth_setting(cfg, parts[1])
+                else:
+                    print("Usage: set-smooth <soft|balanced|crisp>")
+            elif op == "set-blend" and len(parts) == 2:
+                apply_blend_mm(cfg, parts[1])
+            elif op == "set-accel" and len(parts) == 2:
+                apply_accel_val(cfg, parts[1])
             elif op == "set-home":
                 arg = parts[1].lower() if len(parts) >= 2 else ""
                 if arg == "clear":

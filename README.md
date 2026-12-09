@@ -85,6 +85,9 @@ sand> set-lift jog          # jog up to safe travel height, press Enter
 sand> set-lift 15           # or just set +15mm clearance
 sand> set-margin 10         # stay 10mm away from tray walls
 sand> set-speed 50 90       # draw 50 mm/s, travel 90 mm/s
+sand> set-smooth soft       # presets: soft | balanced | crisp (tunes accel, blend, step)
+sand> set-blend 6           # curve blend radius in mm (higher = smoother corners)
+sand> set-accel 0.35        # acceleration in m/s² (0.15..1.5, lower = gentler ramps)
 sand> board                 # print current corners, dimensions, z, home
 ```
 

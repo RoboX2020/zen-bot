@@ -620,27 +620,67 @@ def _subdivide_3d(a: Point3D, b: Point3D, max_seg_m: float = 0.020) -> List[Poin
     ]
 
 
-def _resample_stroke(pts: List[Point3D], min_step_m: float = 0.004) -> List[Point3D]:
-    """Keep curves & corners crisp while avoiding sub-3mm chatter that triggers C204A6."""
+def _point_to_seg_dist3d(p: Point3D, a: Point3D, b: Point3D) -> float:
+    ab = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    ap = (p[0] - a[0], p[1] - a[1], p[2] - a[2])
+    ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2]
+    if ab2 <= 1e-12:
+        return dist3d(p, a)
+    t = max(0.0, min(1.0, (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab2))
+    proj = (a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2])
+    return dist3d(p, proj)
+
+
+def _simplify_3d(pts: List[Point3D], tol_m: float = 0.00025) -> List[Point3D]:
+    """Simplify near-collinear runs so straight moves become single smooth movel() calls."""
+    if len(pts) <= 2:
+        return pts
+    keep = [False] * len(pts)
+    keep[0] = True
+    keep[-1] = True
+    stack = [(0, len(pts) - 1)]
+    while stack:
+        i0, i1 = stack.pop()
+        if i1 - i0 <= 1:
+            continue
+        a, b = pts[i0], pts[i1]
+        best_idx = -1
+        best_d = tol_m
+        for k in range(i0 + 1, i1):
+            d = _point_to_seg_dist3d(pts[k], a, b)
+            if d > best_d:
+                best_d = d
+                best_idx = k
+        if best_idx != -1:
+            keep[best_idx] = True
+            stack.append((i0, best_idx))
+            stack.append((best_idx, i1))
+    return [pt for pt, flag in zip(pts, keep) if flag]
+
+
+def _resample_stroke(pts: List[Point3D], min_step_m: float = 0.008) -> List[Point3D]:
+    """Simplify collinear straight lines, then thin dense curves for smooth constant blending."""
+    pts = _simplify_3d(pts, tol_m=0.00025)
     if len(pts) <= 2:
         return pts
     out: List[Point3D] = [pts[0]]
+    tight_step_m = max(0.0035, min_step_m * 0.55)
     for i in range(1, len(pts) - 1):
         p_prev = out[-1]
         p_cur = pts[i]
         p_next = pts[i + 1]
         d1 = dist3d(p_prev, p_cur)
         d2 = dist3d(p_cur, p_next)
-        is_curve = False
+        is_corner = False
         if d1 > 0.001 and d2 > 0.001:
             v1 = (p_cur[0] - p_prev[0], p_cur[1] - p_prev[1], p_cur[2] - p_prev[2])
             v2 = (p_next[0] - p_cur[0], p_next[1] - p_cur[1], p_next[2] - p_cur[2])
             dot = (v1[0]*v2[0] + v1[1]*v2[1] + v1[2]*v2[2]) / (d1 * d2)
-            if dot < 0.94:
-                is_curve = True
-        if d1 >= min_step_m or (is_curve and d1 >= 0.0032):
+            if dot < 0.90:
+                is_corner = True
+        if d1 >= min_step_m or (is_corner and d1 >= tight_step_m):
             out.append(p_cur)
-    if dist3d(out[-1], pts[-1]) < 0.0008 and len(out) > 1:
+    if dist3d(out[-1], pts[-1]) < 0.001 and len(out) > 1:
         out[-1] = pts[-1]
     else:
         out.append(pts[-1])
@@ -654,8 +694,8 @@ def build_ur_waypoints(
 ) -> Tuple[List[List[float]], Dict[str, float]]:
     """
     Convert 2D [0,1] strokes into UR5e waypoints [x, y, z, rx, ry, rz, v, a, r].
-    Subdivides long travel moves (<= 25mm) and enforces UR5e-safe blend radii
-    so C204A6 blending errors cannot occur.
+    Simplifies collinear straight lines and applies non-overlapping UR5e blend radii
+    for smooth, stutter-free curves without C204A6 errors.
     """
     corners = config["corners"]  # type: ignore[assignment]
     margin_m = float(config.get("margin_m", 0.015))
@@ -665,8 +705,9 @@ def build_ur_waypoints(
     z_lift_m = float(config.get("z_lift_m", 0.025))
     draw_v = float(config.get("draw_speed_mps", 0.05))
     travel_v = float(config.get("travel_speed_mps", 0.09))
-    acc = max(1.00, float(config.get("accel_mps2", 1.00)))
-    blend_m = float(config.get("blend_m", 0.002))
+    acc = max(0.15, float(config.get("accel_mps2", 0.45)))
+    blend_m = max(0.0, float(config.get("blend_m", 0.005)))
+    curve_step_m = max(0.003, float(config.get("curve_step_m", 0.008)))
     orient = config.get("orientation") or corners["bl"][3:6]  # type: ignore[index]
     rx, ry, rz = float(orient[0]), float(orient[1]), float(orient[2])
     rot_deg = int(config.get("rotate_deg", 0))
@@ -681,15 +722,9 @@ def build_ur_waypoints(
 
     def add_move(target: Point3D, v: float, r: float, blend: bool) -> None:
         nonlocal prev_xyz
-        if prev_xyz is not None and dist3d(prev_xyz, target) < 0.0003:
+        if prev_xyz is not None and dist3d(prev_xyz, target) < 0.0004:
             return
-        if prev_xyz is not None:
-            pts = _subdivide_3d(prev_xyz, target, max_seg_m=0.025)
-            for idx, p in enumerate(pts):
-                is_last = idx == len(pts) - 1
-                raw_wps.append((p, v, r if (not is_last or blend) else 0.0, not is_last or blend))
-        else:
-            raw_wps.append((target, v, r if blend else 0.0, blend))
+        raw_wps.append((target, v, r if blend else 0.0, blend))
         prev_xyz = target
 
     # First safety lift straight up from current TCP if lower than z_lift above start
@@ -709,20 +744,20 @@ def build_ur_waypoints(
             map_uv_to_xyz(u, v, corners, margin_m, z_fixed_f, z_offset_m, rot_deg, mirror)
             for (u, v) in stroke
         ]
-        pts3d = _resample_stroke(pts3d_raw, min_step_m=0.006)
+        pts3d = _resample_stroke(pts3d_raw, min_step_m=curve_step_m)
         if len(pts3d) < 2:
             continue
         p0 = pts3d[0]
         p0_up = (p0[0], p0[1], p0[2] + z_lift_m)
 
-        # Travel above start, plunge into sand
+        # Travel above start (blend gently above plunge if clear), plunge into sand
         if prev_xyz is not None:
             travel_dist += dist3d(prev_xyz, p0_up)
         add_move(p0_up, travel_v, 0.0, False)
         travel_dist += z_lift_m
         add_move(p0, draw_v, 0.0, False)
 
-        # Draw stroke with smooth interior blends
+        # Draw stroke with smooth interior blends across curves & gentle corners
         for idx in range(1, len(pts3d)):
             draw_dist += dist3d(pts3d[idx - 1], pts3d[idx])
             is_end = idx == len(pts3d) - 1
@@ -734,25 +769,34 @@ def build_ur_waypoints(
         travel_dist += z_lift_m
         add_move(pend_up, travel_v, 0.0, False)
 
-    # Clamp blend radii safely: disable blend on sharp turns (>45 deg) or near collinear/tiny moves,
-    # and keep r <= 0.25 * min(d_prev, d_next) so adjacent blend spheres never overlap (sum <= 0.5 * seg).
+    # Compute per-vertex blend radii (crisp on sharp >70° corners, smooth across all gentler turns),
+    # then run a strict non-overlapping pass so r[i] + r[i+1] <= 0.85 * seg_len on every edge.
+    n_wps = len(raw_wps)
+    radii = [0.0] * n_wps
+    for i, (xyz, _v, des_r, can_blend) in enumerate(raw_wps):
+        if not can_blend or i <= 0 or i >= n_wps - 1 or des_r <= 0.0:
+            continue
+        p_prev = raw_wps[i - 1][0]
+        p_next = raw_wps[i + 1][0]
+        d_prev = dist3d(p_prev, xyz)
+        d_next = dist3d(xyz, p_next)
+        if d_prev >= 0.002 and d_next >= 0.002:
+            v1 = (xyz[0] - p_prev[0], xyz[1] - p_prev[1], xyz[2] - p_prev[2])
+            v2 = (p_next[0] - xyz[0], p_next[1] - xyz[1], p_next[2] - xyz[2])
+            dot = (v1[0]*v2[0] + v1[1]*v2[1] + v1[2]*v2[2]) / (d_prev * d_next)
+            if dot >= 0.35:
+                radii[i] = min(des_r, 0.44 * min(d_prev, d_next))
+
+    for i in range(n_wps - 1):
+        d = dist3d(raw_wps[i][0], raw_wps[i + 1][0])
+        if d > 0.0 and radii[i] + radii[i + 1] > 0.85 * d:
+            scale = (0.85 * d) / (radii[i] + radii[i + 1])
+            radii[i] *= scale
+            radii[i + 1] *= scale
+
     final_wps: List[List[float]] = []
-    for i, (xyz, v, des_r, can_blend) in enumerate(raw_wps):
-        r = 0.0
-        if can_blend and 0 < i < len(raw_wps) - 1:
-            p_prev = raw_wps[i - 1][0]
-            p_next = raw_wps[i + 1][0]
-            d_prev = dist3d(p_prev, xyz)
-            d_next = dist3d(xyz, p_next)
-            if d_prev >= 0.003 and d_next >= 0.003:
-                v1 = (xyz[0] - p_prev[0], xyz[1] - p_prev[1], xyz[2] - p_prev[2])
-                v2 = (p_next[0] - xyz[0], p_next[1] - xyz[1], p_next[2] - xyz[2])
-                dot = (v1[0]*v2[0] + v1[1]*v2[1] + v1[2]*v2[2]) / (d_prev * d_next)
-                # Only blend smooth turns (angle <= ~60 deg, dot >= 0.5) and not dead-straight collinear (dot < 0.99995)
-                if 0.50 <= dot < 0.99995:
-                    r = min(des_r, 0.25 * min(d_prev, d_next))
-                    if r < 0.0008:
-                        r = 0.0
+    for i, (xyz, v, _des_r, _can_blend) in enumerate(raw_wps):
+        r = radii[i] if radii[i] >= 0.0005 else 0.0
         final_wps.append([xyz[0], xyz[1], xyz[2], rx, ry, rz, v, acc, r])
 
     est_sec = draw_dist / max(draw_v, 1e-4) + travel_dist / max(travel_v, 1e-4)

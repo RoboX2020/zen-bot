@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Deque, List
 
-_Z16 = "[" + ", ".join(["0.0"] * 16) + "]"
+_Z32 = "[" + ", ".join(["0.0"] * 32) + "]"
 
 SCRIPT_TEMPLATE = """def sand_extctrl():
   textmsg("sand_extctrl starting")
@@ -27,7 +27,7 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
     halt
   end
 
-  global CAP = 16
+  global CAP = 32
   global bcmd = {z16}
   global bx = {z16}
   global by = {z16}
@@ -57,8 +57,8 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
       enter_critical
       qc = q_count
       exit_critical
-      if (qc >= 12):
-        sleep(0.015)
+      if (qc >= 24):
+        sleep(0.012)
       else:
         if (not socket_send_line("?", "sand")):
           enter_critical
@@ -147,7 +147,7 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
           enter_critical
           vel_mode = False
           exit_critical
-          sleep(0.02)
+          sleep(0.006)
         end
       end
     end
@@ -243,10 +243,10 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
         in_freedrive = False
       end
       moving_vel = True
-      speedl([lx, ly, lz, lrx, lry, lrz], 0.8, 0.04)
+      speedl([lx, ly, lz, lrx, lry, lrz], 0.45, 0.08)
     elif (do_free):
       if (moving_vel):
-        stopl(1.5)
+        stopl(0.9)
         moving_vel = False
       end
       if (not in_freedrive):
@@ -260,10 +260,10 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
         in_freedrive = False
       end
       if (moving_vel):
-        stopl(1.5)
+        stopl(0.9)
         moving_vel = False
       end
-      sleep(0.02)
+      sleep(0.008)
     end
   end
 
@@ -339,7 +339,7 @@ def main() -> int:
         stop_ev.set()
 
     def extctrl_server() -> None:
-        script_bytes = SCRIPT_TEMPLATE.format(host_ip=host_ip, motion_port=mot_port, z16=_Z16).encode("utf-8")
+        script_bytes = SCRIPT_TEMPLATE.format(host_ip=host_ip, motion_port=mot_port, z16=_Z32).encode("utf-8")
         try:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
