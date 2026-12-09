@@ -119,9 +119,11 @@ defaults to **STEP mode** (`2.0 mm` per tap) so u don't smash into the sand tray
 
 ## 5. draw stuff & cursive calligraphy
 
-### preview first (ascii/braille right in your terminal, zero motion)
+### see all commands / preview first (zero motion)
 ```text
-sand> list
+sand> help              # list every command grouped by category (aliases: commands, ?)
+sand> help move         # filter help for a keyword (e.g. help loop, help handshake)
+sand> list              # list all patterns, saved routines, and waypoints
 sand> preview zen
 sand> preview heart
 sand> preview write Hello World

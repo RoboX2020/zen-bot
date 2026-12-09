@@ -1752,6 +1752,21 @@ def cmd_routine_edit(name: str) -> None:
             continue
         low = line.lower()
         parts = low.split()
+        if low in ("help", "?"):
+            print("Builder commands: show | del <#> | move <from> <to> | clear | save | cancel | help")
+            print(
+                "Valid step commands:\n"
+                "  draw <pattern|text:...|file:...>   write <text> (or calligraphy)\n"
+                "  move <waypoint> [speed_mm_s]       home | goto <bl|br|tr|tl|center>\n"
+                "  handshake (DO3->DI3)               wait <seconds>\n"
+                "  send-signal <pin> [pulse|high|low] [ms]\n"
+                "  wait-signal <pin> [high|low|rising|falling] [timeout_s]\n"
+                "  set-speed <draw> [travel]          set-z-offset <mm>\n"
+                "  rotate <0|90|180|270>              mirror <on|off> | auto-home <on|off>\n"
+                "  loop ... end                       repeat <N> ... end\n"
+                "  loop <single_cmd>                  repeat <N> <single_cmd>"
+            )
+            continue
         if low in ("save", "done"):
             try:
                 compile_routine_tree(steps)
@@ -1831,54 +1846,111 @@ def cmd_routine_run(robot: SandRobot, cfg: dict, name: str, loops_arg: str = "1"
     print(f"\n[OK] Routine '{name}' finished!")
 
 
-def print_help() -> None:
-    print(
-        """
-Commands:
-  status                    Show live robot state, TCP pose, and bridge status
-  jog                       Terminal WASD/QE jogger (Enter captures pose)
-  free / freedrive          Freely move the robot arm by hand (Enter locks arm)
-  calibrate                 2-corner rectangle calibration (edit 1, 2, both, or Z)
-  set-corner <1|2|bl|tr>    Edit/capture Corner 1 (BL) or Corner 2 (TR)
-  edit-corner <1|2|bl|tr>   Alias for set-corner
-  set-z [jog|free|here|auto|mm]  Set draw Z ('jog', 'free', 'here', 'auto', or mm)
-  set-z-offset <mm>         Fine Z depth tweak in mm (e.g. -2 to dig deeper)
-  set-lift <jog|free|mm>    Safe travel lift above sand ('jog', 'free', or mm)
-  set-margin <mm>           Safety margin inside tray edges in mm (default 15)
-  set-speed <draw> [travel] Set draw & travel speeds in mm/s (default 50, 90)
-  set-home [jog|free|here|clear] Set home pose (robot returns here after drawing)
-  auto-home <on|off>        Toggle automatic return to home after drawing
-  home                      Move safely to the saved home position
-  save-pos <name> [jog|free|here] Save a named waypoint (also: set-pos, wp-save)
-  move <name> [speed_mm_s]  Move straight to a saved waypoint (works in routines too!)
-  positions                 List all saved waypoints (also: waypoints)
-  del-pos <name>            Delete a saved waypoint
-  rotate <0|90|180|270>     Rotate drawing orientation on the board
-  mirror <on|off>           Flip drawing horizontally if needed
-  board                     Show calibrated tray coordinates and settings
-  goto <bl|br|tr|tl|center> Safely move above corner/center at lift height
-  io                        Show live Digital Input (DI) & Output (DO) pin states
-  handshake                 Send done pulse on DO3, then wait for DI3 HIGH (aliases: signal, sync, next)
-  send-signal <pin> [mode] [ms]  Send DO signal: pulse (default 500ms), high, or low
-  wait-signal <pin> [mode] [s]   Wait for DI signal: high (default), low, rising, falling
-  wait <seconds>            Pause between commands
-  routine new <name>        Create or edit a saved command list (also: routine edit)
-  routine add <name> <cmd>  Append one command to a saved routine
-  routine show <name>       Print steps in a saved routine
-  routine list              List all saved routines
-  routine delete <name>     Delete a saved routine
-  run <name> [loops|loop]   Run a saved routine (or 'draw <name>')
-  loop <cmd> / repeat N <cmd>  Repeat a single command infinitely or N times
-  (Inside routines: use 'loop' ... 'end' or 'repeat N' ... 'end' blocks!)
-  list                      List patterns AND saved routines
-  preview <pattern>         Render ASCII preview & stats (or text:<msg> / file:<path>)
-  draw <pattern|routine>    Draw a pattern OR run a saved routine on the sand board
-  write [text]              Write custom text in cursive calligraphy (alias: calligraphy)
-  reconnect                 Re-bind ports 50002/50003 after closing ur5e_wasd.py
-  stop                      Immediately send stopl(1.5) & clear queue
-  help / quit               Show help / exit
-"""
-    )
+COMMAND_SECTIONS = [
+    (
+        "Robot & Positioning",
+        [
+            ("status", "", "Show live robot state, TCP pose, and bridge status"),
+            ("jog", "", "Terminal WASD/QE jogger (Enter captures pose)"),
+            ("free", "aliases: freedrive", "Freely move the robot arm by hand (Enter locks arm)"),
+            ("home", "", "Move safely to the saved home position"),
+            ("goto <bl|br|tr|tl|center>", "", "Move safely above a board corner or center at lift height"),
+            ("stop", "", "Immediately send stopl(1.5) & clear motion queue"),
+            ("reconnect", "", "Re-bind ports 50002/50003 if another script held them"),
+        ],
+    ),
+    (
+        "Waypoints (Custom Positions)",
+        [
+            ("save-pos <name> [jog|free|here]", "aliases: set-pos, save-waypoint, wp-save", "Save a named TCP waypoint"),
+            ("move <name> [speed_mm_s]", "aliases: moveto, wp", "Move straight to a saved waypoint (or 'home'; works in routines)"),
+            ("positions", "aliases: waypoints, pos-list", "List all saved waypoints with coordinates"),
+            ("del-pos <name>", "aliases: rm-pos", "Delete a saved waypoint"),
+        ],
+    ),
+    (
+        "Board Calibration & Settings",
+        [
+            ("calibrate", "", "Interactive 2-corner rectangle calibration (Corner 1 BL, Corner 2 TR, Z)"),
+            ("set-corner <1|2|bl|tr>", "aliases: edit-corner", "Edit/re-capture Corner 1 (BL) or Corner 2 (TR)"),
+            ("set-z [jog|free|here|auto|mm]", "", "Set sand draw Z height (interactive menu if no arg)"),
+            ("set-z-offset <mm>", "", "Fine Z depth tweak in mm (e.g. -2 to dig deeper)"),
+            ("set-lift <jog|free|mm>", "", "Set safe travel clearance above sand in mm"),
+            ("set-margin <mm>", "", "Safety margin inside tray edges in mm (default 15)"),
+            ("set-speed <draw> [travel]", "", "Set draw & travel speeds in mm/s (default 50, 90)"),
+            ("set-home [jog|free|here|clear]", "", "Set or clear the saved home pose"),
+            ("auto-home <on|off>", "", "Toggle automatic return to home after finishing a drawing"),
+            ("rotate <0|90|180|270>", "", "Rotate drawing orientation on the tray"),
+            ("mirror <on|off>", "", "Flip drawing horizontally if mirrored"),
+            ("board", "", "Show calibrated tray corners, settings, and waypoints"),
+        ],
+    ),
+    (
+        "Drawing & Preview",
+        [
+            ("list", "", "List all built-in patterns, saved routines, and waypoints"),
+            ("preview <pattern|text:...|file:...>", "", "Render ASCII preview & path stats without moving robot (or 'preview write <text>')"),
+            ("draw <pattern|routine>", "", "Draw a pattern, 'text:<msg>', 'file:<path>', OR run a saved routine"),
+            ("write [text]", "aliases: calligraphy", "Write custom text in cursive calligraphy"),
+        ],
+    ),
+    (
+        "Digital I/O & Delays",
+        [
+            ("io", "", "Show live Digital Input (DI0-7) & Digital Output (DO0-7) pin states"),
+            ("handshake", "aliases: sync, signal, next", "Send done pulse on DO3, then wait for DI3 HIGH"),
+            ("send-signal <pin> [mode] [ms]", "aliases: send, set-do, do", "Set DO pin: pulse (default 500ms), high, or low"),
+            ("wait-signal <pin> [mode] [s]", "aliases: wait-in, wait-di, recv, receive-signal", "Wait for DI pin: high (default), low, rising, or falling"),
+            ("wait <seconds>", "aliases: sleep", "Pause execution for <seconds> (Ctrl+C aborts)"),
+        ],
+    ),
+    (
+        "Routines & Loops",
+        [
+            ("routine new <name>", "aliases: routine edit, routine create, seq", "Open interactive builder to create or edit a saved command list"),
+            ("routine add <name> <cmd>", "", "Append one command step to a saved routine"),
+            ("routine show <name>", "", "Print all numbered steps in a saved routine"),
+            ("routine list", "aliases: routines, routine ls", "List all saved routines"),
+            ("routine delete <name>", "aliases: routine del, routine rm", "Delete a saved routine"),
+            ("routine run <name> [N|loop]", "aliases: run <name>", "Run a saved routine N times or 'loop' forever"),
+            ("loop <cmd> / repeat <N> <cmd>", "aliases: for", "Repeat one command infinitely or N times (use 'loop'..'end' inside routines)"),
+        ],
+    ),
+    (
+        "Help & Session",
+        [
+            ("help [filter]", "aliases: ?, commands, cmds", "Show all commands, or filter by keyword (e.g. 'help move')"),
+            ("quit", "aliases: exit, q", "Exit the CLI cleanly"),
+        ],
+    ),
+]
+
+
+def print_help(topic: str | None = None) -> None:
+    needle = (topic or "").strip().lower()
+    if not needle:
+        print("\n=== UR5e Sand Art CLI — All Possible Commands ===")
+        for section, rows in COMMAND_SECTIONS:
+            print(f"\n[{section}]")
+            for sig, extra, desc in rows:
+                alias_note = f"  [{extra}]" if extra else ""
+                print(f"  {sig:<34} {desc}{alias_note}")
+        print("\nTips: Type 'list' for patterns/routines/waypoints, 'help <word>' to filter, or 'routine new <name>' -> 'help' inside the builder.")
+        return
+
+    matches = []
+    for section, rows in COMMAND_SECTIONS:
+        for sig, extra, desc in rows:
+            haystack = f"{section} {sig} {extra} {desc}".lower()
+            if needle in haystack:
+                matches.append((section, sig, extra, desc))
+    if not matches:
+        print(f"No commands matched '{topic}'. Type 'help' to see every command.")
+        return
+    print(f"\n=== Help matching '{topic}' ===")
+    for section, sig, extra, desc in matches:
+        alias_note = f"  [{extra}]" if extra else ""
+        print(f"  ({section}) {sig:<30} {desc}{alias_note}")
 
 
 def main() -> int:
@@ -1918,6 +1990,8 @@ def main() -> int:
                     print("\nSaved routines (run with 'run <name>' or 'draw <name>'):")
                     for rname, cnt in items:
                         print(f"  {rname:<12} ({cnt} step(s))")
+            elif parts and parts[0].lower() in ("help", "?", "commands", "cmds"):
+                print_help(parts[1] if len(parts) >= 2 else None)
             elif parts and parts[0] == "status":
                 print_status(robot, cfg)
             elif parts and parts[0] == "board":
@@ -1951,8 +2025,8 @@ def main() -> int:
 
             if op in ("quit", "exit", "q"):
                 break
-            if op in ("help", "?"):
-                print_help()
+            if op in ("help", "?", "commands", "cmds"):
+                print_help(" ".join(parts[1:]) if len(parts) >= 2 else None)
             elif op == "status":
                 print_status(robot, cfg)
             elif op == "board":
