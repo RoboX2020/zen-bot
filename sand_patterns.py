@@ -347,6 +347,146 @@ def gen_hilbert(width_mm: float, height_mm: float, order: int = 3) -> List[Strok
     return [pts]
 
 
+def _pitchfork_strokes(sx: float, sy: float, cx: float = 0.5, cy: float = 0.5, scale: float = 1.0) -> List[Stroke2D]:
+    """Build iconic ASU-style 3-prong Pitchfork trident strokes centered at (cx, cy)."""
+    def pt(x: float, y: float) -> Point2D:
+        return (
+            max(0.0, min(1.0, cx + sx * scale * x)),
+            max(0.0, min(1.0, cy + sy * scale * y)),
+        )
+
+    # 1. Center shaft + sharp spearhead tip
+    shaft = [
+        pt(0.0, -0.94),
+        pt(0.0, 0.94),
+    ]
+    center_tip = [
+        pt(-0.08, 0.72),
+        pt(0.0, 0.96),
+        pt(0.08, 0.72),
+    ]
+    # 2. Crossbar + left & right curved trident prongs + tapered tips
+    trident = [
+        pt(-0.34, 0.64),
+        pt(-0.42, 0.86),
+        pt(-0.46, 0.52),
+        pt(-0.42, 0.14),
+        pt(-0.22, 0.06),
+        pt(0.22, 0.06),
+        pt(0.42, 0.14),
+        pt(0.46, 0.52),
+        pt(0.42, 0.86),
+        pt(0.34, 0.64),
+    ]
+    # 3. Collar accent below crossbar
+    collar = [
+        pt(-0.12, -0.04),
+        pt(0.12, -0.04),
+    ]
+    return [shaft, center_tip, trident, collar]
+
+
+def gen_pitchfork(width_mm: float, height_mm: float) -> List[Stroke2D]:
+    """ASU Sun Devil Pitchfork trident."""
+    sx, sy = _aspect_scale(width_mm, height_mm)
+    return _pitchfork_strokes(sx, sy, cx=0.5, cy=0.5, scale=0.96)
+
+
+def gen_asu(width_mm: float, height_mm: float) -> List[Stroke2D]:
+    """Bold geometric 'ASU' monogram with pitchfork accent underline."""
+    sx, sy = _aspect_scale(width_mm, height_mm)
+    # Use full width nicely while keeping letters well-proportioned
+    lx = min(0.44, max(sx * 0.95, 0.36))
+    ly = min(0.40, sy * 0.85)
+
+    def pt(x: float, y: float) -> Point2D:
+        return (
+            max(0.0, min(1.0, 0.5 + lx * x)),
+            max(0.0, min(1.0, 0.54 + ly * y)),
+        )
+
+    # Bold block 'A' (x in [-0.95, -0.38])
+    letter_a = [
+        pt(-0.92, -0.45),
+        pt(-0.65, 0.55),
+        pt(-0.38, -0.45),
+    ]
+    a_bar = [
+        pt(-0.82, -0.05),
+        pt(-0.48, -0.05),
+    ]
+
+    # Flowing bold 'S' (x in [-0.24, +0.26])
+    letter_s: Stroke2D = []
+    s_ctrl = [
+        (0.22, 0.42), (0.04, 0.56), (-0.18, 0.44), (-0.18, 0.14),
+        (0.02, 0.04), (0.22, -0.08), (0.22, -0.36), (0.00, -0.48), (-0.22, -0.34),
+    ]
+    for x, y in s_ctrl:
+        letter_s.append(pt(x, y))
+
+    # Bold 'U' (x in [+0.40, +0.92])
+    letter_u = [
+        pt(0.42, 0.55),
+        pt(0.42, -0.22),
+        pt(0.52, -0.42),
+        pt(0.67, -0.48),
+        pt(0.82, -0.42),
+        pt(0.92, -0.22),
+        pt(0.92, 0.55),
+    ]
+
+    # Horizontal spear/pitchfork underline below ASU
+    underline = [
+        pt(-0.95, -0.76),
+        pt(0.95, -0.76),
+    ]
+    fork_tip = [
+        pt(0.76, -0.66),
+        pt(0.96, -0.76),
+        pt(0.76, -0.86),
+    ]
+    prong_top = [
+        pt(0.64, -0.64),
+        pt(0.84, -0.64),
+    ]
+    prong_bot = [
+        pt(0.64, -0.88),
+        pt(0.84, -0.88),
+    ]
+
+    return [letter_a, a_bar, letter_s, letter_u, underline, fork_tip, prong_top, prong_bot]
+
+
+def gen_sundevil(width_mm: float, height_mm: float) -> List[Stroke2D]:
+    """ASU Desert Crest: rising Arizona sun arcs + centered Pitchfork + desert horizon."""
+    sx, sy = _aspect_scale(width_mm, height_mm)
+    strokes: List[Stroke2D] = []
+
+    # Rising sun arcs behind pitchfork
+    for rad in (0.92, 0.70):
+        arc: Stroke2D = []
+        for i in range(41):
+            ang = math.pi * i / 40.0
+            u = 0.5 + sx * rad * math.cos(ang)
+            v = 0.24 + sy * rad * 0.90 * math.sin(ang)
+            if 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0:
+                arc.append((u, v))
+        if len(arc) >= 2:
+            strokes.append(arc)
+
+    # Desert horizon ripple lines at bottom
+    for y_off in (-0.64, -0.78):
+        strokes.append([
+            (max(0.0, 0.5 - sx * 0.94), max(0.0, 0.5 + sy * y_off)),
+            (min(1.0, 0.5 + sx * 0.94), max(0.0, 0.5 + sy * y_off)),
+        ])
+
+    # Centered pitchfork rising out of the sun
+    strokes.extend(_pitchfork_strokes(sx, sy, cx=0.5, cy=0.52, scale=0.72))
+    return strokes
+
+
 PATTERNS: Dict[str, Tuple[str, Callable[[float, float], List[Stroke2D]]]] = {
     "zen": ("Japanese Karesansui garden (waves around stone islands)", gen_zen_garden),
     "spiral": ("Unbroken Archimedean Zen spiral", gen_spiral),
@@ -362,6 +502,9 @@ PATTERNS: Dict[str, Tuple[str, Callable[[float, float], List[Stroke2D]]]] = {
     "sun": ("Radiant sun with alternating beams", gen_sun),
     "butterfly": ("Continuous parametric butterfly", gen_butterfly),
     "hilbert": ("Unbroken Hilbert space-filling labyrinth", gen_hilbert),
+    "pitchfork": ("ASU Sun Devil Pitchfork trident", gen_pitchfork),
+    "asu": ("Bold ASU monogram + pitchfork underline", gen_asu),
+    "sundevil": ("ASU rising desert sun crest + pitchfork", gen_sundevil),
     "rake": ("Full-tray serpentine combing pass (reset sand)", gen_rake),
 }
 

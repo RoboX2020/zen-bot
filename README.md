@@ -135,6 +135,9 @@ sand> draw flower       # 6-petal sakura blossom
 sand> draw sun          # sun + beams
 sand> draw butterfly    # parametric butterfly
 sand> draw hilbert      # unbroken space-filling labyrinth
+sand> draw pitchfork    # asu sun devil pitchfork trident
+sand> draw asu          # bold asu monogram + pitchfork underline
+sand> draw sundevil     # rising desert sun crest + pitchfork
 sand> draw rake         # combs the whole tray flat to erase & start over
 ```
 you can also draw custom normalized `[0..1]` stroke json files (`[[[u0, v0], [u1, v1], ...], ...]`):
