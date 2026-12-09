@@ -1,0 +1,26 @@
+def wasd_rtde():
+  lh = -1
+  st = 0
+  while (True):
+    h = read_input_integer_register(25)
+    if (h != lh):
+      lh = h
+      st = 0
+    else:
+      st = st + 1
+    end
+    if (read_input_integer_register(24) == 1 and st < 15):
+      v = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      i = 0
+      while (i < 6):
+        v[i] = read_input_float_register(24 + i)
+        i = i + 1
+      end
+      speedl(v, 0.8, 0.04)
+    else:
+      stopl(1.5)
+      sync()
+    end
+  end
+end
+wasd_rtde()

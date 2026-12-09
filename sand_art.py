@@ -1,0 +1,1355 @@
+#!/usr/bin/env python3
+"""
+UR5e Japanese Sand Art (Karesansui) Terminal CLI.
+
+Features:
+  - Interactive terminal CLI to calibrate sand board corners & Z height
+  - Built-in terminal WASD/QE jogger (or use ur5e_wasd.py / Freedrive)
+  - Unicode Braille ASCII preview before drawing
+  - Smooth blended movel() streaming via External Control (50002) + Motion Socket (50003)
+  - Works in Manual + Local mode without needing the Remote Control password
+"""
+
+import argparse
+import curses
+import json
+import math
+import os
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
+
+import cursive_font as cf
+import sand_patterns as sp
+
+DEFAULT_IP = "192.168.1.103"
+DASHBOARD_PORT = 29999
+REALTIME_PORT = 30003
+EXTCTRL_PORT = 50002
+MOTION_PORT = 50003
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "board_config.json")
+
+ROBOT_MODES = {
+    -1: "NO_CONTROLLER",
+    0: "DISCONNECTED",
+    1: "CONFIRM_SAFETY",
+    2: "BOOTING",
+    3: "POWER_OFF",
+    4: "POWER_ON",
+    5: "IDLE",
+    6: "BACKDRIVE",
+    7: "RUNNING",
+    8: "UPDATING_FIRMWARE",
+}
+
+SAFETY_MODES = {
+    1: "NORMAL",
+    2: "REDUCED",
+    3: "PROTECTIVE_STOP",
+    4: "RECOVERY",
+    5: "SAFEGUARD_STOP",
+    6: "SYSTEM_EMERGENCY_STOP",
+    7: "ROBOT_EMERGENCY_STOP",
+    8: "VIOLATION",
+    9: "FAULT",
+}
+
+JOG_KEYS = {
+    "w": (1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    "s": (-1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    "a": (0.0, 1.0, 0.0, 0.0, 0.0, 0.0),
+    "d": (0.0, -1.0, 0.0, 0.0, 0.0, 0.0),
+    "q": (0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+    "e": (0.0, 0.0, -1.0, 0.0, 0.0, 0.0),
+}
+JOG_STEPS = [0.0005, 0.001, 0.002, 0.005, 0.015]  # 0.5, 1, 2 (default), 5, 15 mm
+JOG_SPEEDS = [0.006, 0.015, 0.035, 0.080]        # 6, 15 (default), 35, 80 mm/s
+
+
+def detect_local_ip(robot_ip: str) -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((robot_ip, DASHBOARD_PORT))
+            return s.getsockname()[0]
+    except Exception:
+        return "192.168.1.100"
+
+
+def dashboard_cmd(host: str, cmd: str, timeout: float = 1.5) -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect((host, DASHBOARD_PORT))
+        s.recv(1024)
+        s.sendall((cmd.strip() + "\n").encode("utf-8"))
+        return s.recv(4096).decode("utf-8", errors="replace").strip()
+
+
+class SandRobot:
+    def __init__(self, ip: str, dry_run: bool = False) -> None:
+        self.ip = ip
+        self.dry_run = dry_run
+        self.host_ip = detect_local_ip(ip)
+        self.lock = threading.Lock()
+        self.stop_ev = threading.Event()
+
+        self.rt_connected = False
+        self.q_actual: Tuple[float, ...] = (0.0,) * 6
+        self.tcp_actual: Tuple[float, ...] = (0.5, -0.2, 0.25, 0.0, math.pi, 0.0)
+        self.tcp_speed: Tuple[float, ...] = (0.0,) * 6
+        self.robot_mode = 7 if dry_run else -1
+        self.safety_mode = 1 if dry_run else 0
+        self.program_state = "PLAYING (DRY RUN)" if dry_run else "UNKNOWN"
+
+        self.bridge_listening = False
+        self.bridge_error = ""
+        self.extctrl_sent = False
+        self.motion_connected = dry_run
+        self.remaining_wps = 0
+        self.queue_done_ev = threading.Event()
+        self._proc: Optional[subprocess.Popen] = None
+
+    def start(self) -> None:
+        if self.dry_run:
+            self.rt_connected = True
+            return
+        self.stop_ev.clear()
+        threading.Thread(target=self._rt_loop, daemon=True).start()
+        threading.Thread(target=self._dash_loop, daemon=True).start()
+        self.start_bridge()
+
+    def stop(self) -> None:
+        self.send_stop()
+        self.stop_ev.set()
+        self._stop_bridge()
+
+    def _stop_bridge(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def start_bridge(self) -> bool:
+        if self.dry_run:
+            self.bridge_listening = True
+            self.motion_connected = True
+            return True
+        if self._proc is not None and self._proc.poll() is None and self.bridge_listening:
+            return True
+        self._stop_bridge()
+        with self.lock:
+            self.bridge_listening = False
+            self.bridge_error = ""
+            self.extctrl_sent = False
+            self.motion_connected = False
+
+        bridge_path = os.path.join(BASE_DIR, "sand_bridge.py")
+        py_bin = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+        proc = subprocess.Popen(
+            [py_bin, bridge_path, self.host_ip, str(EXTCTRL_PORT), str(MOTION_PORT)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        self._proc = proc
+        threading.Thread(target=self._bridge_reader, args=(proc,), daemon=True).start()
+        deadline = time.time() + 1.0
+        while time.time() < deadline:
+            with self.lock:
+                if self.bridge_listening or self.bridge_error:
+                    break
+            time.sleep(0.05)
+        with self.lock:
+            return self.bridge_listening
+
+    def _bridge_reader(self, proc: subprocess.Popen) -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if self.stop_ev.is_set():
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            ev = msg.get("event")
+            with self.lock:
+                if ev == "listening":
+                    self.bridge_listening = True
+                    self.bridge_error = ""
+                elif ev == "bind_failed":
+                    self.bridge_listening = False
+                    self.bridge_error = f"Port {msg.get('port')} busy ({msg.get('message')})"
+                elif ev == "extctrl_sent":
+                    self.extctrl_sent = True
+                elif ev == "motion_connected":
+                    self.motion_connected = True
+                    self.bridge_error = ""
+                elif ev == "motion_disconnected":
+                    self.motion_connected = False
+                elif ev == "wp_progress":
+                    self.remaining_wps = int(msg.get("remaining", 0))
+                elif ev == "queue_empty":
+                    self.remaining_wps = 0
+                    self.queue_done_ev.set()
+                elif ev == "error":
+                    self.bridge_error = str(msg.get("message", ""))
+
+    def _bridge_send(self, obj: dict) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
+
+    def send_speedl(self, vel: Tuple[float, float, float, float, float, float]) -> None:
+        if self.dry_run:
+            return
+        self._bridge_send({"cmd": "speedl", "vel": list(vel)})
+
+    def send_idle(self) -> None:
+        if self.dry_run:
+            return
+        self._bridge_send({"cmd": "idle"})
+
+    def send_stop(self) -> None:
+        if self.dry_run:
+            self.queue_done_ev.set()
+            return
+        self._bridge_send({"cmd": "stop"})
+
+    def enqueue_waypoints(self, wps: List[List[float]]) -> None:
+        self.queue_done_ev.clear()
+        with self.lock:
+            self.remaining_wps = len(wps)
+        if self.dry_run:
+            return
+        # Send in batches of 100 to avoid oversized stdin lines
+        for i in range(0, len(wps), 100):
+            self._bridge_send({"cmd": "enqueue", "waypoints": wps[i : i + 100]})
+
+    def _recv_exact(self, sock: socket.socket, n: int) -> Optional[bytes]:
+        chunks = []
+        rem = n
+        while rem > 0 and not self.stop_ev.is_set():
+            chunk = sock.recv(rem)
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            rem -= len(chunk)
+        return b"".join(chunks) if rem == 0 else None
+
+    def _rt_loop(self) -> None:
+        while not self.stop_ev.is_set():
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(2.0)
+                sock.connect((self.ip, REALTIME_PORT))
+                with self.lock:
+                    self.rt_connected = True
+                while not self.stop_ev.is_set():
+                    hdr = self._recv_exact(sock, 4)
+                    if not hdr:
+                        break
+                    (plen,) = struct.unpack("!i", hdr)
+                    if plen < 4 or plen > 16384:
+                        break
+                    body = self._recv_exact(sock, plen - 4)
+                    if not body:
+                        break
+                    pkt = hdr + body
+                    if len(pkt) >= 820:
+                        q = struct.unpack_from("!6d", pkt, 252)
+                        tcp = struct.unpack_from("!6d", pkt, 444)
+                        spd = struct.unpack_from("!6d", pkt, 492)
+                        rm = int(round(struct.unpack_from("!d", pkt, 756)[0]))
+                        sm = int(round(struct.unpack_from("!d", pkt, 812)[0]))
+                        with self.lock:
+                            self.q_actual = q
+                            self.tcp_actual = tcp
+                            self.tcp_speed = spd
+                            self.robot_mode = rm
+                            self.safety_mode = sm
+            except Exception:
+                with self.lock:
+                    self.rt_connected = False
+                time.sleep(1.0)
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+
+    def _dash_loop(self) -> None:
+        while not self.stop_ev.is_set():
+            try:
+                ps = dashboard_cmd(self.ip, "programState", timeout=1.0)
+                with self.lock:
+                    self.program_state = ps
+            except Exception:
+                pass
+            for _ in range(10):
+                if self.stop_ev.is_set():
+                    return
+                time.sleep(0.1)
+
+
+# ---------------------------------------------------------------------------
+# Board Config Persistence
+# ---------------------------------------------------------------------------
+
+def default_config() -> dict:
+    return {
+        "corners": {
+            "bl": [0.35, -0.25, 0.15, 0.0, math.pi, 0.0],
+            "tr": [0.65, 0.05, 0.15, 0.0, math.pi, 0.0],
+        },
+        "calibrated": False,
+        "z_fixed": None,         # float meters if fixed Z set, else None (uses corner Z plane)
+        "z_offset_m": 0.0,       # fine offset relative to surface / z_fixed
+        "z_lift_m": 0.025,       # 25mm travel lift above sand
+        "margin_m": 0.015,       # 15mm inside tray walls
+        "draw_speed_mps": 0.050,
+        "travel_speed_mps": 0.090,
+        "accel_mps2": 0.80,
+        "blend_m": 0.002,
+        "orientation": None,     # [rx, ry, rz] captured from corners
+        "rotate_deg": 0,         # 0, 90, 180, 270 rotation on the board
+        "mirror": False,         # True to flip horizontally if needed
+        "home_pose": None,       # optional [x, y, z, rx, ry, rz] home position
+        "auto_home": True,       # return to home_pose after drawing completes
+    }
+
+
+def load_config() -> dict:
+    cfg = default_config()
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        cfg.update(loaded)
+    # Keep strictly 2 opposite corners (bl, tr)
+    raw_c = cfg.get("corners", {})
+    cfg["corners"] = {
+        "bl": list(raw_c.get("bl", cfg["corners"]["bl"])),
+        "tr": list(raw_c.get("tr", cfg["corners"]["tr"])),
+    }
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Built-in Terminal Curses Jogger
+# ---------------------------------------------------------------------------
+
+def run_terminal_jog(robot: SandRobot, prompt_label: str = "Jog to position") -> Optional[Tuple[float, ...]]:
+    if not robot.bridge_listening:
+        if not robot.start_bridge():
+            print("Cannot jog here: port 50002/50003 is held by another process (e.g. ur5e_wasd.py).")
+            print("Either jog using ur5e_wasd.py, or press ESC in ur5e_wasd.py and run 'reconnect'.")
+            return None
+
+    captured: Optional[Tuple[float, ...]] = None
+
+    def _curses_jog(stdscr: "curses.window") -> None:
+        nonlocal captured
+        curses.curs_set(0)
+        stdscr.nodelay(True)
+        stdscr.timeout(30)
+        step_mode = True
+        step_idx = 2   # 2.0 mm per press default
+        spd_idx = 1    # 15 mm/s default in Hold mode
+        last_seen: Dict[str, float] = {}
+        was_moving = False
+        ttl = 0.14     # short hold TTL so taps don't overshoot in Hold mode
+        last_step_time = 0.0
+        with robot.lock:
+            target_tcp = list(robot.tcp_actual)
+
+        while True:
+            now = time.time()
+            ch = stdscr.getch()
+            while ch != -1:
+                if ch in (10, 13):  # Enter -> capture & return
+                    robot.send_idle()
+                    with robot.lock:
+                        captured = robot.tcp_actual
+                    return
+                if ch == 27:  # ESC -> cancel
+                    robot.send_idle()
+                    return
+                if ch == ord(" "):
+                    last_seen.clear()
+                    robot.send_stop()
+                    was_moving = False
+                    with robot.lock:
+                        target_tcp = list(robot.tcp_actual)
+                elif ch in (ord("m"), ord("M")):
+                    last_seen.clear()
+                    robot.send_stop()
+                    was_moving = False
+                    step_mode = not step_mode
+                    with robot.lock:
+                        target_tcp = list(robot.tcp_actual)
+                elif ch in (ord("+"), ord("="), ord("]")):
+                    if step_mode:
+                        step_idx = min(len(JOG_STEPS) - 1, step_idx + 1)
+                    else:
+                        spd_idx = min(len(JOG_SPEEDS) - 1, spd_idx + 1)
+                elif ch in (ord("-"), ord("_"), ord("[")):
+                    if step_mode:
+                        step_idx = max(0, step_idx - 1)
+                    else:
+                        spd_idx = max(0, spd_idx - 1)
+                elif 0 <= ch < 256:
+                    k = chr(ch).lower()
+                    if k in JOG_KEYS:
+                        if step_mode:
+                            with robot.lock:
+                                rem = robot.remaining_wps
+                                cur_tcp = robot.tcp_actual
+                                spd_now = math.sqrt(sum(v * v for v in robot.tcp_speed[:3]))
+                            if rem == 0 and spd_now < 0.002 and (now - last_step_time) > 0.35:
+                                target_tcp = list(cur_tcp)
+                            if rem < 2:
+                                step_m = JOG_STEPS[step_idx]
+                                vec = JOG_KEYS[k]
+                                target_tcp[0] += vec[0] * step_m
+                                target_tcp[1] += vec[1] * step_m
+                                target_tcp[2] += vec[2] * step_m
+                                last_step_time = now
+                                step_v = min(0.08, max(0.015, step_m * 6.0))
+                                robot.enqueue_waypoints([[
+                                    target_tcp[0], target_tcp[1], target_tcp[2],
+                                    target_tcp[3], target_tcp[4], target_tcp[5],
+                                    step_v, 0.8, 0.0,
+                                ]])
+                        else:
+                            last_seen[k] = now
+                ch = stdscr.getch()
+
+            if not step_mode:
+                active = {k for k, ts in last_seen.items() if now - ts <= ttl}
+                last_seen = {k: last_seen[k] for k in active}
+                spd = JOG_SPEEDS[spd_idx]
+
+                if active:
+                    vx = vy = vz = 0.0
+                    for k in active:
+                        vec = JOG_KEYS[k]
+                        vx += vec[0]
+                        vy += vec[1]
+                        vz += vec[2]
+                    norm = math.hypot(vx, math.hypot(vy, vz))
+                    if norm > 1.0:
+                        vx, vy, vz = vx / norm, vy / norm, vz / norm
+                    robot.send_speedl((vx * spd, vy * spd, vz * spd, 0.0, 0.0, 0.0))
+                    was_moving = True
+                elif was_moving:
+                    robot.send_idle()
+                    was_moving = False
+            else:
+                active = set()
+
+            with robot.lock:
+                tcp = robot.tcp_actual
+                mot = robot.motion_connected
+                prog = robot.program_state
+
+            stdscr.erase()
+            held = ",".join(sorted(active)).upper() or "-"
+            mode_line = (
+                f"Mode: STEP ({JOG_STEPS[step_idx]*1000:.1f} mm/press)"
+                if step_mode
+                else f"Mode: HOLD ({JOG_SPEEDS[spd_idx]*1000:.0f} mm/s) | Keys: {held}"
+            )
+            lines = [
+                f"JOG MODE: {prompt_label}",
+                "------------------------------------------------------------",
+                "Move: W(+X) S(-X)  A(+Y) D(-Y)  Q(+Z) E(-Z)",
+                "[+/-] Step/Speed | [M] Toggle STEP/HOLD | [SPACE] Stop",
+                "[ENTER] Capture Pose & Return | [ESC] Back",
+                "------------------------------------------------------------",
+                f"Motion 50003: {'CONNECTED' if mot else 'WAITING (press Play on pendant)'} | Prog: {prog}",
+                mode_line,
+                f"TCP: X={tcp[0]*1000:+.1f}mm  Y={tcp[1]*1000:+.1f}mm  Z={tcp[2]*1000:+.1f}mm",
+                f"Ori: Rx={tcp[3]:+.3f}  Ry={tcp[4]:+.3f}  Rz={tcp[5]:+.3f}",
+            ]
+            for r, t in enumerate(lines):
+                try:
+                    stdscr.addstr(r, 0, t[: curses.COLS - 1])
+                except curses.error:
+                    pass
+            stdscr.refresh()
+
+    curses.wrapper(_curses_jog)
+    return captured
+
+
+# ---------------------------------------------------------------------------
+# CLI Helpers & Commands
+# ---------------------------------------------------------------------------
+
+def ensure_bridge_ready(robot: SandRobot) -> bool:
+    if robot.dry_run:
+        return True
+    if not robot.bridge_listening:
+        if not robot.start_bridge():
+            with robot.lock:
+                err = robot.bridge_error
+            print(f"[!] Bridge not listening: {err}")
+            print("    Close ur5e_wasd.py (press ESC in its window) and try again.")
+            return False
+    with robot.lock:
+        mot = robot.motion_connected
+        prog = robot.program_state
+    if not mot:
+        print(f"[!] Waiting for UR5e External Control on port 50002/50003 (Program: {prog})...")
+        print("    On Teach Pendant: press Stop (if paused) then Play (▶) on External Control.")
+        deadline = time.time() + 20.0
+        while time.time() < deadline:
+            with robot.lock:
+                if robot.motion_connected:
+                    print("[OK] UR5e motion socket connected!")
+                    return True
+            time.sleep(0.25)
+        print("[!] Timed out waiting for UR5e to press Play / connect on 50003.")
+        return False
+    return True
+
+
+def print_status(robot: SandRobot, cfg: dict) -> None:
+    with robot.lock:
+        rt = robot.rt_connected
+        tcp = robot.tcp_actual
+        q = robot.q_actual
+        rm = ROBOT_MODES.get(robot.robot_mode, str(robot.robot_mode))
+        sm = SAFETY_MODES.get(robot.safety_mode, str(robot.safety_mode))
+        ps = robot.program_state
+        bl = robot.bridge_listening
+        be = robot.bridge_error
+        es = robot.extctrl_sent
+        mc = robot.motion_connected
+
+    print(f"Robot IP: {robot.ip} | RT(30003): {'OK' if rt else 'DOWN'} | Mode: {rm} | Safety: {sm}")
+    print(f"Program : {ps}")
+    print(f"Bridge  : listen={'YES' if bl else 'NO'} | 50002={'SENT' if es else 'waiting'} | 50003={'CONNECTED' if mc else 'waiting'}")
+    if be:
+        print(f"Bridge err: {be}")
+    print(f"TCP (mm): X={tcp[0]*1000:+.2f}  Y={tcp[1]*1000:+.2f}  Z={tcp[2]*1000:+.2f} | Ori=({tcp[3]:+.3f}, {tcp[4]:+.3f}, {tcp[5]:+.3f})")
+    print("Joints  : " + "  ".join(f"J{i+1}={math.degrees(v):+.1f}°" for i, v in enumerate(q)))
+    hp = cfg.get("home_pose")
+    h_str = f"({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm) auto={'ON' if cfg.get('auto_home', True) else 'OFF'}" if hp else "Not set"
+    print(f"Board   : calibrated={cfg.get('calibrated', False)} | Home: {h_str}")
+
+
+def check_board_geometry(cfg: dict) -> Optional[str]:
+    c = sp.expand_corners(
+        cfg["corners"],
+        rotate_deg=int(cfg.get("rotate_deg", 0)),
+        mirror=bool(cfg.get("mirror", False)),
+    )
+    edges = [
+        ("W(BL-BR)", sp.dist3d(c["bl"], c["br"])),
+        ("H(BL-TL)", sp.dist3d(c["bl"], c["tl"])),
+    ]
+    bad = [f"{name}={d*1000:.1f}mm" for name, d in edges if d < 0.020]
+    if bad:
+        return "Board width/height < 20mm: " + ", ".join(bad)
+    return None
+
+
+def print_board(cfg: dict) -> None:
+    corners = cfg["corners"]
+    rot_deg = int(cfg.get("rotate_deg", 0))
+    mirror = bool(cfg.get("mirror", False))
+    w_m, h_m = sp.board_dimensions(corners, rotate_deg=rot_deg, mirror=mirror)
+    z_vals = [corners[k][2] for k in ("bl", "tr")]
+    print(f"Board calibrated : {cfg.get('calibrated', False)} ({CONFIG_PATH})")
+    warn = check_board_geometry(cfg)
+    if warn:
+        print(f"[!] WARNING      : {warn}")
+    print(f"Dimensions       : {w_m*1000:.1f} mm (W) x {h_m*1000:.1f} mm (H)")
+    print(f"Margin           : {cfg['margin_m']*1000:.1f} mm (usable: {max(0, w_m-2*cfg['margin_m'])*1000:.1f} x {max(0, h_m-2*cfg['margin_m'])*1000:.1f} mm)")
+    if cfg.get("z_fixed") is not None:
+        print(f"Draw Z           : FIXED {cfg['z_fixed']*1000:.2f} mm + offset {cfg['z_offset_m']*1000:+.2f} mm")
+    else:
+        print(f"Draw Z           : CORNER PLANE ({min(z_vals)*1000:.2f}..{max(z_vals)*1000:.2f} mm) + offset {cfg['z_offset_m']*1000:+.2f} mm")
+    print(f"Lift clearance   : +{cfg['z_lift_m']*1000:.1f} mm above draw Z")
+    print(f"Speed / Accel    : draw={cfg['draw_speed_mps']*1000:.0f} mm/s, travel={cfg['travel_speed_mps']*1000:.0f} mm/s, acc={cfg['accel_mps2']*1000:.0f} mm/s²")
+    print(f"Orientation      : rotate={rot_deg}°, mirror={'ON' if mirror else 'OFF'}")
+    for idx, (k, tag) in enumerate([("bl", "Corner 1 (BL)"), ("tr", "Corner 2 (TR)")], 1):
+        c = corners[k]
+        print(f"  {tag}: X={c[0]*1000:+.2f}  Y={c[1]*1000:+.2f}  Z={c[2]*1000:+.2f} mm")
+    hp = cfg.get("home_pose")
+    if hp:
+        print(f"  Home         : X={hp[0]*1000:+.2f}  Y={hp[1]*1000:+.2f}  Z={hp[2]*1000:+.2f} mm (auto-return={'ON' if cfg.get('auto_home', True) else 'OFF'})")
+    else:
+        print("  Home         : Not set (run 'set-home')")
+
+
+def normalize_corner_key(raw: str) -> Optional[str]:
+    k = raw.strip().lower()
+    if k in ("1", "c1", "bl"):
+        return "bl"
+    if k in ("2", "c2", "tr"):
+        return "tr"
+    return None
+
+
+def capture_pose_prompt(robot: SandRobot, label: str, existing: Optional[List[float]] = None) -> Optional[List[float]]:
+    while True:
+        with robot.lock:
+            tcp = robot.tcp_actual
+        ans = input(
+            f"  [{label}] Live TCP=({tcp[0]*1000:+.1f}, {tcp[1]*1000:+.1f}, {tcp[2]*1000:+.1f} mm).\n"
+            f"    Enter=capture live, 'j'=jog, 'x y z'=manual mm, 'c'=cancel: "
+        ).strip()
+        low = ans.lower()
+        if low == "":
+            return [float(x) for x in tcp]
+        if low == "j":
+            res = run_terminal_jog(robot, f"Move to {label} at sand surface")
+            if res is not None:
+                return [float(x) for x in res]
+        elif low == "c":
+            return None
+        else:
+            parts = ans.replace(",", " ").split()
+            if len(parts) == 3:
+                try:
+                    x, y, z = (float(p) / 1000.0 for p in parts)
+                    ori = existing[3:6] if existing and len(existing) >= 6 else list(tcp[3:6])
+                    return [x, y, z, float(ori[0]), float(ori[1]), float(ori[2])]
+                except ValueError:
+                    pass
+            print("    Invalid input. Press Enter, 'j', 'c', or enter 'X Y Z' in mm.")
+
+
+def _reference_draw_z(cfg: dict) -> float:
+    if cfg.get("z_fixed") is not None:
+        return float(cfg["z_fixed"])
+    c = cfg["corners"]
+    return 0.5 * (float(c["bl"][2]) + float(c["tr"][2]))
+
+
+def _edit_z_settings(robot: SandRobot, cfg: dict) -> None:
+    while True:
+        with robot.lock:
+            cur_z_mm = robot.tcp_actual[2] * 1000.0
+        cur_cfg = f"FIXED {cfg['z_fixed']*1000:.2f} mm" if cfg.get("z_fixed") is not None else "CORNER PLANE"
+        z_mode = input(
+            f"\nDraw Z ({cur_cfg}, live Z={cur_z_mm:+.1f} mm):\n"
+            f"  [Enter]=keep, 'j'=jog to Z, 'here'=use live Z, 'auto'=corner plane, or Z in mm: "
+        ).strip().lower()
+        if z_mode == "":
+            break
+        if z_mode == "j":
+            res = run_terminal_jog(robot, "Jog Z to sand surface (Q/E up/down, Enter=set draw Z)")
+            if res is not None:
+                cfg["z_fixed"] = float(res[2])
+                print(f"  -> Draw Z set to {cfg['z_fixed']*1000:.2f} mm")
+                break
+        elif z_mode == "here":
+            with robot.lock:
+                cfg["z_fixed"] = float(robot.tcp_actual[2])
+            print(f"  -> Draw Z set to {cfg['z_fixed']*1000:.2f} mm")
+            break
+        elif z_mode == "auto":
+            cfg["z_fixed"] = None
+            print("  -> Draw Z set to corner plane.")
+            break
+        else:
+            try:
+                cfg["z_fixed"] = float(z_mode) / 1000.0
+                print(f"  -> Draw Z set to {cfg['z_fixed']*1000:.2f} mm")
+                break
+            except ValueError:
+                print("  Invalid input.")
+
+    ref_z = _reference_draw_z(cfg)
+    lift_in = input(
+        f"Travel lift clearance above draw Z in mm [{cfg['z_lift_m']*1000:.0f}] ('j'=jog to clearance height): "
+    ).strip().lower()
+    if lift_in == "j":
+        res = run_terminal_jog(robot, f"Jog Z above draw height ({ref_z*1000:.1f} mm), Enter=set lift")
+        if res is not None:
+            lift_m = float(res[2]) - ref_z
+            if lift_m < 0.002:
+                print(f"  [!] Jogged Z ({res[2]*1000:.1f} mm) is not above draw Z ({ref_z*1000:.1f} mm); keeping {cfg['z_lift_m']*1000:.1f} mm.")
+            else:
+                cfg["z_lift_m"] = lift_m
+                print(f"  -> Lift clearance set to +{cfg['z_lift_m']*1000:.1f} mm")
+    elif lift_in:
+        try:
+            cfg["z_lift_m"] = max(0.003, float(lift_in) / 1000.0)
+        except ValueError:
+            print("  Invalid lift value, keeping previous.")
+
+    marg_in = input(f"Safety margin from tray edges in mm [{cfg['margin_m']*1000:.0f}]: ").strip()
+    if marg_in:
+        try:
+            cfg["margin_m"] = max(0.0, float(marg_in) / 1000.0)
+        except ValueError:
+            print("  Invalid margin value, keeping previous.")
+
+
+def cmd_calibrate(robot: SandRobot, cfg: dict) -> None:
+    while True:
+        print("\n=== 2-Corner Rectangle Sand Tray Calibration ===")
+        print_board(cfg)
+        choice = input(
+            "\nEdit: [1] Corner 1 (BL)  [2] Corner 2 (TR)  [a] Both corners  [z] Z/Lift/Margin  [Enter] Save & Done  [c] Cancel: "
+        ).strip().lower()
+        if choice == "":
+            cfg["calibrated"] = True
+            if cfg.get("orientation") is None:
+                cfg["orientation"] = cfg["corners"]["bl"][3:6]
+            save_config(cfg)
+            print("Calibration saved!")
+            return
+        if choice == "c":
+            print("Exited calibration without saving.")
+            return
+        if choice == "1":
+            pose = capture_pose_prompt(robot, "Corner 1 (BL)", cfg["corners"]["bl"])
+            if pose is not None:
+                cfg["corners"]["bl"] = pose
+                cfg["orientation"] = pose[3:6]
+                cfg["calibrated"] = True
+                save_config(cfg)
+        elif choice == "2":
+            pose = capture_pose_prompt(robot, "Corner 2 (TR)", cfg["corners"]["tr"])
+            if pose is not None:
+                cfg["corners"]["tr"] = pose
+                cfg["calibrated"] = True
+                save_config(cfg)
+        elif choice == "a":
+            p1 = capture_pose_prompt(robot, "Corner 1 (BL)", cfg["corners"]["bl"])
+            if p1 is None:
+                continue
+            p2 = capture_pose_prompt(robot, "Corner 2 (TR)", cfg["corners"]["tr"])
+            if p2 is None:
+                continue
+            cfg["corners"]["bl"] = p1
+            cfg["corners"]["tr"] = p2
+            cfg["orientation"] = p1[3:6]
+            cfg["calibrated"] = True
+            _edit_z_settings(robot, cfg)
+            save_config(cfg)
+            print("\nCalibration saved!")
+            print_board(cfg)
+            return
+        elif choice == "z":
+            _edit_z_settings(robot, cfg)
+            save_config(cfg)
+        else:
+            print("Invalid choice.")
+
+
+def resolve_pattern(arg: str, w_mm: float, h_mm: float) -> Tuple[str, List[sp.Stroke2D]]:
+    if arg.startswith("file:"):
+        path = arg[5:]
+        return path, sp.load_json_strokes(path)
+    if arg.startswith("text:"):
+        txt = arg[5:].strip()
+        if not txt:
+            raise ValueError("Text cannot be empty.")
+        return f"cursive ({txt})", cf.generate_cursive_strokes(txt, w_mm, h_mm)
+    if arg in sp.PATTERNS:
+        desc, fn = sp.PATTERNS[arg]
+        return f"{arg} ({desc})", fn(w_mm, h_mm)
+    raise KeyError(f"Unknown pattern '{arg}'. Run 'list' to see options.")
+
+
+def cmd_write(robot: SandRobot, cfg: dict, text: str = "", preview_only: bool = False) -> None:
+    if not text.strip():
+        text = input("Enter cursive text (use \\n for new line): ").strip()
+    if not text:
+        print("Cancelled (empty text).")
+        return
+    text = text.replace("\\n", "\n")
+    fl_ans = input("Add underline flourish? (y/N): ").strip().lower() if not preview_only else "n"
+    flourish = fl_ans == "y"
+
+    w_m, h_m = sp.board_dimensions(
+        cfg["corners"],
+        rotate_deg=int(cfg.get("rotate_deg", 0)),
+        mirror=bool(cfg.get("mirror", False)),
+    )
+    w_eff_mm = max(10.0, (w_m - 2.0 * cfg["margin_m"]) * 1000.0)
+    h_eff_mm = max(10.0, (h_m - 2.0 * cfg["margin_m"]) * 1000.0)
+    strokes = cf.generate_cursive_strokes(text, w_eff_mm, h_eff_mm, flourish=flourish)
+    if not strokes:
+        print("No drawable strokes generated for that text.")
+        return
+
+    with robot.lock:
+        cur_tcp = robot.tcp_actual
+    wps, stats = sp.build_ur_waypoints(strokes, cfg, current_tcp=None if preview_only else cur_tcp)
+    print(f"\nCalligraphy: {text!r}")
+    print(sp.render_ascii_preview(strokes, w_eff_mm, h_eff_mm))
+    print(
+        f"Strokes: {int(stats['strokes'])} | Waypoints: {int(stats['waypoints'])} | "
+        f"Draw: {stats['draw_mm']:.0f} mm | Est time: {stats['est_sec']:.1f} s | "
+        f"Lift: +{cfg['z_lift_m']*1000:.0f} mm"
+    )
+    if preview_only:
+        return
+    if not cfg.get("calibrated"):
+        ans = input("[!] Board has NOT been calibrated yet! Continue anyway? (y/N): ").strip().lower()
+        if ans != "y":
+            return
+    geom_warn = check_board_geometry(cfg)
+    if geom_warn:
+        print(f"[!] {geom_warn}")
+        ans = input("    Continue anyway? (y/N): ").strip().lower()
+        if ans != "y":
+            return
+    confirm = input("Type 'draw' or press Enter to WRITE (anything else cancels): ").strip().lower()
+    if confirm not in ("", "draw", "write", "y", "yes"):
+        print("Cancelled.")
+        return
+    if _execute_waypoints(robot, wps) and cfg.get("home_pose") and cfg.get("auto_home", True):
+        cmd_home(robot, cfg)
+
+
+def cmd_preview(cfg: dict, pat_arg: str) -> Optional[Tuple[str, List[sp.Stroke2D], List[List[float]], Dict[str, float]]]:
+    w_m, h_m = sp.board_dimensions(
+        cfg["corners"],
+        rotate_deg=int(cfg.get("rotate_deg", 0)),
+        mirror=bool(cfg.get("mirror", False)),
+    )
+    w_eff_mm = max(10.0, (w_m - 2.0 * cfg["margin_m"]) * 1000.0)
+    h_eff_mm = max(10.0, (h_m - 2.0 * cfg["margin_m"]) * 1000.0)
+    try:
+        label, strokes = resolve_pattern(pat_arg, w_eff_mm, h_eff_mm)
+    except Exception as exc:
+        print(f"Error: {exc}")
+        return None
+    wps, stats = sp.build_ur_waypoints(strokes, cfg)
+    print(f"\nPattern: {label}")
+    print(sp.render_ascii_preview(strokes, w_eff_mm, h_eff_mm))
+    print(
+        f"Strokes: {int(stats['strokes'])} | Waypoints: {int(stats['waypoints'])} | "
+        f"Draw: {stats['draw_mm']:.0f} mm | Travel: {stats['travel_mm']:.0f} mm | "
+        f"Est time: {stats['est_sec']:.1f} s"
+    )
+    if not cfg.get("calibrated"):
+        print("[!] WARNING: Board is NOT calibrated yet (using placeholder corners). Run 'calibrate' first!")
+    return label, strokes, wps, stats
+
+
+def cmd_draw(robot: SandRobot, cfg: dict, pat_arg: str) -> None:
+    if not cfg.get("calibrated"):
+        ans = input("[!] Board has NOT been calibrated yet! Continue anyway? (y/N): ").strip().lower()
+        if ans != "y":
+            return
+    geom_warn = check_board_geometry(cfg)
+    if geom_warn:
+        print(f"[!] {geom_warn}")
+        ans = input("    Two corners look identical/too close. Continue anyway? (y/N): ").strip().lower()
+        if ans != "y":
+            return
+
+    w_m, h_m = sp.board_dimensions(
+        cfg["corners"],
+        rotate_deg=int(cfg.get("rotate_deg", 0)),
+        mirror=bool(cfg.get("mirror", False)),
+    )
+    w_eff_mm = max(10.0, (w_m - 2.0 * cfg["margin_m"]) * 1000.0)
+    h_eff_mm = max(10.0, (h_m - 2.0 * cfg["margin_m"]) * 1000.0)
+    try:
+        label, strokes = resolve_pattern(pat_arg, w_eff_mm, h_eff_mm)
+    except Exception as exc:
+        print(f"Error: {exc}")
+        return
+
+    with robot.lock:
+        cur_tcp = robot.tcp_actual
+    wps, stats = sp.build_ur_waypoints(strokes, cfg, current_tcp=cur_tcp)
+    print(f"\nPattern: {label}")
+    print(sp.render_ascii_preview(strokes, w_eff_mm, h_eff_mm))
+    print(
+        f"Strokes: {int(stats['strokes'])} | Waypoints: {int(stats['waypoints'])} | "
+        f"Draw: {stats['draw_mm']:.0f} mm | Est time: {stats['est_sec']:.1f} s | "
+        f"Lift: +{cfg['z_lift_m']*1000:.0f} mm"
+    )
+
+    confirm = input("Type 'draw' or press Enter to START (anything else cancels): ").strip().lower()
+    if confirm not in ("", "draw", "y", "yes"):
+        print("Cancelled.")
+        return
+
+    if not ensure_bridge_ready(robot):
+        return
+    if _execute_waypoints(robot, wps) and cfg.get("home_pose") and cfg.get("auto_home", True):
+        cmd_home(robot, cfg)
+
+
+def _execute_waypoints(robot: SandRobot, wps: List[List[float]]) -> bool:
+    if not ensure_bridge_ready(robot):
+        return False
+
+    total = len(wps)
+    robot.enqueue_waypoints(wps)
+    print("Drawing... Press Ctrl+C at ANY time to STOP immediately.")
+    try:
+        if robot.dry_run:
+            for step in range(0, total + 1, max(1, total // 10)):
+                pct = min(100, int(100 * step / max(1, total)))
+                sys.stdout.write(f"\r  [DRY RUN] {step}/{total} ({pct}%)   ")
+                sys.stdout.flush()
+                time.sleep(0.05)
+            print("\nDone (dry run).")
+            return True
+
+        still_since: Optional[float] = None
+        while True:
+            with robot.lock:
+                rem = robot.remaining_wps
+                tcp = robot.tcp_actual
+                spd = math.sqrt(sum(v * v for v in robot.tcp_speed[:3]))
+                mot = robot.motion_connected
+            done = total - rem
+            pct = int(100 * done / max(1, total))
+            bar_n = int(24 * done / max(1, total))
+            bar = "#" * bar_n + "-" * (24 - bar_n)
+            sys.stdout.write(
+                f"\r  [{bar}] {done}/{total} ({pct}%) | TCP=({tcp[0]*1000:+.0f},{tcp[1]*1000:+.0f},{tcp[2]*1000:+.0f})mm "
+            )
+            sys.stdout.flush()
+            if not mot:
+                print("\n[!] UR5e motion socket disconnected.")
+                return False
+            if robot.queue_done_ev.is_set():
+                if spd < 0.002:
+                    if still_since is None:
+                        still_since = time.time()
+                    elif time.time() - still_since >= 0.60:
+                        print("\n[OK] Drawing complete!")
+                        return True
+                else:
+                    still_since = None
+            time.sleep(0.08)
+    except KeyboardInterrupt:
+        robot.send_stop()
+        print("\n[!] ABORTED by user — sent stopl(1.5) to UR5e!")
+        return False
+
+
+def cmd_home(robot: SandRobot, cfg: dict) -> None:
+    hp = cfg.get("home_pose")
+    if not hp or len(hp) < 6:
+        print("[!] Home position is not set. Run 'set-home' first.")
+        return
+    if not ensure_bridge_ready(robot):
+        return
+    with robot.lock:
+        cur = robot.tcp_actual
+    orient = cfg.get("orientation") or cfg["corners"]["bl"][3:6]
+    crx, cry, crz = float(orient[0]), float(orient[1]), float(orient[2])
+    hrx, hry, hrz = float(hp[3]), float(hp[4]), float(hp[5])
+    tv = float(cfg["travel_speed_mps"])
+    acc = max(0.80, float(cfg["accel_mps2"]))
+    safe_z = max(float(cur[2]), _reference_draw_z(cfg) + float(cfg["z_lift_m"]), float(hp[2]))
+
+    wps: List[List[float]] = []
+    prev = (float(cur[0]), float(cur[1]), float(cur[2]))
+    for p in sp._subdivide_3d(prev, (prev[0], prev[1], safe_z), max_seg_m=0.025):
+        if sp.dist3d(prev, p) > 0.0005:
+            wps.append([p[0], p[1], p[2], crx, cry, crz, tv, acc, 0.0])
+            prev = p
+    above_home = (float(hp[0]), float(hp[1]), safe_z)
+    for p in sp._subdivide_3d(prev, above_home, max_seg_m=0.025):
+        if sp.dist3d(prev, p) > 0.0005:
+            wps.append([p[0], p[1], p[2], crx, cry, crz, tv, acc, 0.0])
+            prev = p
+    home_xyz = (float(hp[0]), float(hp[1]), float(hp[2]))
+    for p in sp._subdivide_3d(prev, home_xyz, max_seg_m=0.025):
+        wps.append([p[0], p[1], p[2], hrx, hry, hrz, tv, acc, 0.0])
+        prev = p
+    if not wps:
+        wps.append([home_xyz[0], home_xyz[1], home_xyz[2], hrx, hry, hrz, tv, acc, 0.0])
+
+    print(f"Returning to HOME ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)...")
+    if robot.dry_run:
+        print("[OK] Arrived at HOME (dry run).")
+        return
+    try:
+        robot.enqueue_waypoints(wps)
+        robot.queue_done_ev.wait(timeout=30.0)
+        still_since: Optional[float] = None
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            with robot.lock:
+                spd = math.sqrt(sum(v * v for v in robot.tcp_speed[:3]))
+            if spd < 0.002:
+                if still_since is None:
+                    still_since = time.time()
+                elif time.time() - still_since >= 0.35:
+                    break
+            else:
+                still_since = None
+            time.sleep(0.05)
+        print("[OK] Arrived at HOME!")
+    except KeyboardInterrupt:
+        robot.send_stop()
+        print("\n[!] Home move aborted — sent stopl(1.5).")
+
+
+def cmd_goto(robot: SandRobot, cfg: dict, target: str) -> None:
+    if not cfg.get("calibrated"):
+        print("[!] Board is not calibrated yet. Run 'calibrate' first.")
+        return
+    uv_map = {
+        "bl": (0.0, 0.0),
+        "br": (1.0, 0.0),
+        "tr": (1.0, 1.0),
+        "tl": (0.0, 1.0),
+        "center": (0.5, 0.5),
+    }
+    if target not in uv_map:
+        print("Usage: goto <bl|br|tr|tl|center>")
+        return
+    if not ensure_bridge_ready(robot):
+        return
+    u, v = uv_map[target]
+    z_fixed = float(cfg["z_fixed"]) if cfg.get("z_fixed") is not None else None
+    xyz = sp.map_uv_to_xyz(
+        u, v, cfg["corners"], float(cfg["margin_m"]), z_fixed, float(cfg["z_offset_m"]),
+        rotate_deg=int(cfg.get("rotate_deg", 0)),
+        mirror=bool(cfg.get("mirror", False)),
+    )
+    lift = float(cfg["z_lift_m"])
+    with robot.lock:
+        cur = robot.tcp_actual
+    orient = cfg.get("orientation") or cfg["corners"]["bl"][3:6]
+    rx, ry, rz = float(orient[0]), float(orient[1]), float(orient[2])
+    tv = float(cfg["travel_speed_mps"])
+    acc = float(cfg["accel_mps2"])
+
+    safe_z = max(cur[2], xyz[2] + lift)
+    wps = [
+        [cur[0], cur[1], safe_z, rx, ry, rz, tv, acc, 0.0],
+        [xyz[0], xyz[1], xyz[2] + lift, rx, ry, rz, tv, acc, 0.0],
+    ]
+    print(f"Moving safely above {target.upper()} ({xyz[0]*1000:+.1f}, {xyz[1]*1000:+.1f}, {(xyz[2]+lift)*1000:+.1f} mm)...")
+    robot.enqueue_waypoints(wps)
+    if not robot.dry_run:
+        robot.queue_done_ev.wait(timeout=15.0)
+        time.sleep(0.3)
+    print("Arrived above target.")
+
+
+def print_help() -> None:
+    print(
+        """
+Commands:
+  status                    Show live robot state, TCP pose, and bridge status
+  jog                       Terminal WASD/QE jogger (Enter captures pose)
+  calibrate                 2-corner rectangle calibration (edit 1, 2, both, or Z)
+  set-corner <1|2|bl|tr>    Edit/capture Corner 1 (BL) or Corner 2 (TR)
+  edit-corner <1|2|bl|tr>   Alias for set-corner
+  set-z [jog|here|auto|mm]  Set draw Z ('jog', 'here', 'auto' plane, or mm)
+  set-z-offset <mm>         Fine Z depth tweak in mm (e.g. -2 to dig deeper)
+  set-lift <jog|mm>         Safe travel lift above sand ('jog' or mm)
+  set-margin <mm>           Safety margin inside tray edges in mm (default 15)
+  set-speed <draw> [travel] Set draw & travel speeds in mm/s (default 50, 90)
+  set-home [jog|here|clear] Set home pose (robot returns here after drawing)
+  auto-home <on|off>        Toggle automatic return to home after drawing
+  home                      Move safely to the saved home position
+  rotate <0|90|180|270>     Rotate drawing orientation on the board
+  mirror <on|off>           Flip drawing horizontally if needed
+  board                     Show calibrated tray coordinates and settings
+  goto <bl|br|tr|tl|center> Safely move above corner/center at lift height
+  list                      List built-in Japanese sand art patterns
+  preview <pattern>         Render ASCII preview & stats (or text:<msg> / file:<path>)
+  draw <pattern>            Preview, confirm, and draw on the sand board
+  write [text]              Write custom text in cursive calligraphy (alias: calligraphy)
+  reconnect                 Re-bind ports 50002/50003 after closing ur5e_wasd.py
+  stop                      Immediately send stopl(1.5) & clear queue
+  help / quit               Show help / exit
+"""
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="UR5e Japanese Sand Art Terminal CLI")
+    parser.add_argument("--ip", default=DEFAULT_IP, help=f"UR5e IPv4 address (default: {DEFAULT_IP})")
+    parser.add_argument("--dry-run", action="store_true", help="Run without connecting to a real robot")
+    parser.add_argument("--cmd", help="Run a single command non-interactively (e.g. 'preview zen')")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    robot = SandRobot(args.ip, dry_run=args.dry_run)
+    robot.start()
+    deadline = time.time() + 1.0
+    while time.time() < deadline:
+        with robot.lock:
+            if robot.robot_mode != -1:
+                break
+        time.sleep(0.05)
+
+    try:
+        if args.cmd:
+            parts = shlex.split(args.cmd)
+            if parts and parts[0] == "preview" and len(parts) > 1:
+                if parts[1] == "write" and len(parts) > 2:
+                    cmd_write(robot, cfg, " ".join(parts[2:]), preview_only=True)
+                else:
+                    cmd_preview(cfg, " ".join(parts[1:]))
+            elif parts and parts[0] in ("write", "calligraphy") and len(parts) > 1:
+                cmd_write(robot, cfg, " ".join(parts[1:]), preview_only=True)
+            elif parts and parts[0] == "list":
+                for k, (desc, _) in sp.PATTERNS.items():
+                    print(f"  {k:<12} {desc}")
+            elif parts and parts[0] == "status":
+                print_status(robot, cfg)
+            elif parts and parts[0] == "board":
+                print_board(cfg)
+            else:
+                print(f"Unsupported --cmd: {args.cmd}")
+            return 0
+
+        print("UR5e Japanese Sand Art CLI (type 'help' for commands)")
+        print_status(robot, cfg)
+
+        while True:
+            try:
+                raw = input("\nsand> ").strip()
+            except EOFError:
+                break
+            except KeyboardInterrupt:
+                print()
+                continue
+            if not raw:
+                continue
+            try:
+                parts = shlex.split(raw)
+            except ValueError as exc:
+                print(f"Parse error: {exc}")
+                continue
+            op = parts[0].lower()
+
+            if op in ("quit", "exit", "q"):
+                break
+            if op in ("help", "?"):
+                print_help()
+            elif op == "status":
+                print_status(robot, cfg)
+            elif op == "board":
+                print_board(cfg)
+            elif op == "jog":
+                run_terminal_jog(robot, "Manual WASD/QE Jog")
+            elif op == "calibrate":
+                cmd_calibrate(robot, cfg)
+            elif op in ("set-corner", "edit-corner") and len(parts) == 2:
+                key = normalize_corner_key(parts[1])
+                if key is None:
+                    print("Usage: set-corner <1|2|bl|tr>")
+                    continue
+                label = "Corner 1 (BL)" if key == "bl" else "Corner 2 (TR)"
+                pose = capture_pose_prompt(robot, label, cfg["corners"][key])
+                if pose is not None:
+                    cfg["corners"][key] = pose
+                    if key == "bl" or cfg.get("orientation") is None:
+                        cfg["orientation"] = pose[3:6]
+                    cfg["calibrated"] = True
+                    save_config(cfg)
+                    print(f"Updated {label}: ({pose[0]*1000:+.1f}, {pose[1]*1000:+.1f}, {pose[2]*1000:+.1f} mm)")
+            elif op == "set-z":
+                if len(parts) == 1:
+                    _edit_z_settings(robot, cfg)
+                    save_config(cfg)
+                    continue
+                val = parts[1].lower()
+                if val == "jog":
+                    res = run_terminal_jog(robot, "Jog Z to sand surface (Q/E up/down, Enter=set draw Z)")
+                    if res is None:
+                        continue
+                    cfg["z_fixed"] = float(res[2])
+                    print(f"Draw Z locked to jogged TCP Z = {cfg['z_fixed']*1000:.2f} mm")
+                elif val == "here":
+                    with robot.lock:
+                        cfg["z_fixed"] = float(robot.tcp_actual[2])
+                    print(f"Draw Z locked to current TCP Z = {cfg['z_fixed']*1000:.2f} mm")
+                elif val == "auto":
+                    cfg["z_fixed"] = None
+                    print("Draw Z set to corner plane.")
+                else:
+                    cfg["z_fixed"] = float(val) / 1000.0
+                    print(f"Draw Z set to {cfg['z_fixed']*1000:.2f} mm")
+                if len(parts) >= 3:
+                    cfg["z_lift_m"] = max(0.003, float(parts[2]) / 1000.0)
+                save_config(cfg)
+            elif op == "set-z-offset" and len(parts) == 2:
+                cfg["z_offset_m"] = float(parts[1]) / 1000.0
+                save_config(cfg)
+                print(f"Z offset = {cfg['z_offset_m']*1000:+.2f} mm")
+            elif op == "set-lift" and len(parts) == 2:
+                if parts[1].lower() == "jog":
+                    ref_z = _reference_draw_z(cfg)
+                    res = run_terminal_jog(robot, f"Jog Z above draw height ({ref_z*1000:.1f} mm), Enter=set lift")
+                    if res is not None:
+                        lift_m = float(res[2]) - ref_z
+                        if lift_m < 0.002:
+                            print(f"Jogged Z ({res[2]*1000:.1f} mm) is not above draw Z ({ref_z*1000:.1f} mm).")
+                        else:
+                            cfg["z_lift_m"] = lift_m
+                            save_config(cfg)
+                            print(f"Lift clearance = +{cfg['z_lift_m']*1000:.1f} mm")
+                else:
+                    cfg["z_lift_m"] = max(0.003, float(parts[1]) / 1000.0)
+                    save_config(cfg)
+                    print(f"Lift clearance = +{cfg['z_lift_m']*1000:.1f} mm")
+            elif op == "set-margin" and len(parts) == 2:
+                cfg["margin_m"] = max(0.0, float(parts[1]) / 1000.0)
+                save_config(cfg)
+                print(f"Margin = {cfg['margin_m']*1000:.1f} mm")
+            elif op == "set-speed" and len(parts) >= 2:
+                cfg["draw_speed_mps"] = max(0.005, min(0.22, float(parts[1]) / 1000.0))
+                if len(parts) >= 3:
+                    cfg["travel_speed_mps"] = max(0.010, min(0.22, float(parts[2]) / 1000.0))
+                save_config(cfg)
+                print(f"Speed: draw={cfg['draw_speed_mps']*1000:.0f} mm/s, travel={cfg['travel_speed_mps']*1000:.0f} mm/s")
+            elif op == "set-home":
+                arg = parts[1].lower() if len(parts) >= 2 else ""
+                if arg == "clear":
+                    cfg["home_pose"] = None
+                    save_config(cfg)
+                    print("Home position cleared.")
+                elif arg == "here":
+                    with robot.lock:
+                        cfg["home_pose"] = [float(x) for x in robot.tcp_actual]
+                    save_config(cfg)
+                    hp = cfg["home_pose"]
+                    print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+                elif arg == "jog":
+                    res = run_terminal_jog(robot, "Jog to HOME position (Enter=save)")
+                    if res is not None:
+                        cfg["home_pose"] = [float(x) for x in res]
+                        save_config(cfg)
+                        hp = cfg["home_pose"]
+                        print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+                elif not arg:
+                    ans = input("Set HOME — [Enter]=live TCP, 'j'=jog, 'clear'=disable, 'c'=cancel: ").strip().lower()
+                    if ans == "c":
+                        continue
+                    if ans == "clear":
+                        cfg["home_pose"] = None
+                        save_config(cfg)
+                        print("Home position cleared.")
+                    elif ans == "j":
+                        res = run_terminal_jog(robot, "Jog to HOME position (Enter=save)")
+                        if res is not None:
+                            cfg["home_pose"] = [float(x) for x in res]
+                            save_config(cfg)
+                            hp = cfg["home_pose"]
+                            print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+                    else:
+                        with robot.lock:
+                            cfg["home_pose"] = [float(x) for x in robot.tcp_actual]
+                        save_config(cfg)
+                        hp = cfg["home_pose"]
+                        print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+                else:
+                    print("Usage: set-home [jog|here|clear]")
+            elif op == "auto-home" and len(parts) == 2:
+                val = parts[1].lower()
+                if val in ("on", "true", "1", "yes"):
+                    cfg["auto_home"] = True
+                elif val in ("off", "false", "0", "no"):
+                    cfg["auto_home"] = False
+                else:
+                    print("Usage: auto-home <on|off>")
+                    continue
+                save_config(cfg)
+                print(f"Auto-home after drawing: {'ON' if cfg['auto_home'] else 'OFF'}")
+            elif op == "home":
+                cmd_home(robot, cfg)
+            elif op == "rotate" and len(parts) == 2:
+                try:
+                    deg = int(parts[1]) % 360
+                    if deg not in (0, 90, 180, 270):
+                        raise ValueError
+                    cfg["rotate_deg"] = deg
+                    save_config(cfg)
+                    print(f"Board rotation set to {deg}°.")
+                except ValueError:
+                    print("Usage: rotate <0|90|180|270>")
+            elif op == "mirror" and len(parts) == 2:
+                val = parts[1].lower()
+                if val in ("on", "true", "1", "yes"):
+                    cfg["mirror"] = True
+                elif val in ("off", "false", "0", "no"):
+                    cfg["mirror"] = False
+                else:
+                    print("Usage: mirror <on|off>")
+                    continue
+                save_config(cfg)
+                print(f"Board mirror: {'ON' if cfg['mirror'] else 'OFF'}")
+            elif op == "list":
+                print("\nAvailable patterns:")
+                for k, (desc, _) in sp.PATTERNS.items():
+                    print(f"  {k:<12} {desc}")
+                print("  text:<msg>   Cursive calligraphy text")
+                print("  file:<path>  Custom normalized [0..1] strokes JSON")
+            elif op == "preview" and len(parts) >= 2:
+                if parts[1].lower() in ("write", "calligraphy") and len(parts) >= 3:
+                    cmd_write(robot, cfg, raw.split(None, 2)[2], preview_only=True)
+                else:
+                    cmd_preview(cfg, raw.split(None, 1)[1])
+            elif op == "draw" and len(parts) >= 2:
+                cmd_draw(robot, cfg, raw.split(None, 1)[1])
+            elif op in ("write", "calligraphy"):
+                inline_txt = raw.split(None, 1)[1] if len(parts) >= 2 else ""
+                cmd_write(robot, cfg, inline_txt, preview_only=False)
+            elif op == "goto" and len(parts) == 2:
+                cmd_goto(robot, cfg, parts[1].lower())
+            elif op == "reconnect":
+                ok = robot.start_bridge()
+                print("Bridge listening on 50002/50003!" if ok else f"Still failed: {robot.bridge_error}")
+            elif op == "stop":
+                robot.send_stop()
+                print("Sent stopl(1.5).")
+            else:
+                print("Unknown command or missing argument. Type 'help'.")
+    finally:
+        robot.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
