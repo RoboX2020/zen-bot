@@ -180,19 +180,28 @@ sand> wait-signal 0 high          # pause until DI0 goes HIGH (also supports: lo
 sand> wait 2.5                    # sleep 2.5s
 ```
 
-### build, save & run a routine
+### build, save & run a routine (with finite or infinite loops!)
+inside any routine u can use `repeat <N> ... end` or `loop ... end` (infinite loop until `Ctrl+C`), even nested:
 ```text
 sand> routine new my_show
 add[my_show]> draw rake
+add[my_show]> loop
 add[my_show]> draw zen
 add[my_show]> send-signal 0 pulse 500
 add[my_show]> wait-signal 0 high
-add[my_show]> write Hello
+add[my_show]> draw pitchfork
 add[my_show]> send-signal 0 pulse 500
-add[my_show]> home
+add[my_show]> wait-signal 0 high
+add[my_show]> end
 add[my_show]> save
 ```
-*(inside `add[...]>` you can also run `show`, `del <#>`, `move <from> <to>`, `clear`, `cancel`.)*
+*(inside `add[...]>` you can also use `repeat 3` ... `end`, one-liners like `repeat 3 draw heart` or `loop draw zen`, plus `show`, `del <#>`, `move <from> <to>`, `clear`, `cancel`.)*
+
+u can also loop one command straight from the prompt:
+```text
+sand> repeat 3 draw heart
+sand> loop draw zen
+```
 
 run it anytime (from the prompt or straight from terminal):
 ```text

@@ -1311,13 +1311,139 @@ def list_routines() -> List[Tuple[str, int]]:
     return out
 
 
+def _parse_loop_header(raw: str) -> Optional[Tuple[str, Optional[int], Optional[str]]]:
+    """
+    Parse loop/repeat syntax:
+      - 'loop' / 'while true' / 'repeat inf|forever|loop' -> ('block', None, None)
+      - 'repeat 3' / 'repeat 3x' / 'for 3'              -> ('block', 3, None)
+      - 'loop <cmd>'                                     -> ('inline', None, '<cmd>')
+      - 'repeat 3 <cmd>'                                 -> ('inline', 3, '<cmd>')
+      - 'end' / 'endloop' / 'endrepeat'                  -> ('end', None, None)
+    Returns None for normal steps.
+    """
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        return None
+    parts = s.split()
+    op = parts[0].lower().rstrip(":")
+
+    if op in ("end", "endloop", "endrepeat"):
+        return ("end", None, None)
+    if op == "while" and len(parts) == 2 and parts[1].lower().rstrip(":") in ("true", "1"):
+        return ("block", None, None)
+    if op == "loop":
+        if len(parts) == 1:
+            return ("block", None, None)
+        return ("inline", None, s.split(None, 1)[1])
+    if op in ("repeat", "for"):
+        if len(parts) < 2:
+            raise ValueError(f"Missing count in '{s}' (e.g. 'repeat 3' or 'repeat inf')")
+        tok = parts[1].lower().rstrip(":")
+        if tok in ("inf", "forever", "loop", "infinite"):
+            cnt: Optional[int] = None
+        else:
+            num_s = tok[:-1] if tok.endswith("x") else tok
+            try:
+                cnt = int(num_s)
+            except ValueError as exc:
+                raise ValueError(f"Invalid repeat count '{parts[1]}' in '{s}'") from exc
+            if cnt < 1:
+                raise ValueError(f"Repeat count must be >= 1 in '{s}'")
+        if len(parts) == 2:
+            return ("block", cnt, None)
+        return ("inline", cnt, s.split(None, 2)[2])
+    return None
+
+
+def compile_routine_tree(steps: List[str]) -> List[tuple]:
+    """Compile flat step strings (with nested loop/repeat..end) into an execution tree."""
+    root: List[tuple] = []
+    stack: List[Tuple[Optional[int], List[tuple], int]] = []  # (count, body, start_line)
+
+    for idx, raw in enumerate(steps, 1):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        parsed = _parse_loop_header(s)
+        cur_list = stack[-1][1] if stack else root
+        if parsed is None:
+            cur_list.append(("step", s))
+            continue
+        kind, cnt, inline_cmd = parsed
+        if kind == "block":
+            stack.append((cnt, [], idx))
+        elif kind == "inline":
+            assert inline_cmd is not None
+            cur_list.append(("loop", cnt, [("step", inline_cmd)]))
+        elif kind == "end":
+            if not stack:
+                raise ValueError(f"Unexpected 'end' at step #{idx} with no open loop/repeat.")
+            done_cnt, body, _start_ln = stack.pop()
+            parent = stack[-1][1] if stack else root
+            parent.append(("loop", done_cnt, body))
+
+    if stack:
+        cnt, _body, start_ln = stack[-1]
+        lbl = "loop" if cnt is None else f"repeat {cnt}"
+        raise ValueError(f"Unclosed '{lbl}' starting at step #{start_ln} — add 'end'.")
+    return root
+
+
 def print_routine_steps(name: str, steps: List[str]) -> None:
     print(f"\nRoutine '{name}' ({len(steps)} step(s)):")
     if not steps:
         print("  (empty)")
         return
+    indent = 0
     for idx, st in enumerate(steps, 1):
-        print(f"  {idx:2d}. {st}")
+        try:
+            parsed = _parse_loop_header(st)
+        except ValueError:
+            parsed = None
+        if parsed and parsed[0] == "end":
+            indent = max(0, indent - 1)
+        pad = "  " * indent
+        print(f"  {idx:2d}. {pad}{st}")
+        if parsed and parsed[0] == "block":
+            indent += 1
+    try:
+        compile_routine_tree(steps)
+    except ValueError as exc:
+        print(f"  [!] Syntax note: {exc}")
+
+
+def execute_routine_nodes(
+    robot: SandRobot,
+    cfg: dict,
+    nodes: List[tuple],
+    tag: str,
+    auto_confirm: bool = True,
+) -> bool:
+    for node in nodes:
+        ntype = node[0]
+        if ntype == "step":
+            raw_cmd = node[1]
+            print(f"\n[{tag}] {raw_cmd}")
+            if not execute_step(robot, cfg, raw_cmd, auto_confirm=auto_confirm):
+                return False
+        elif ntype == "loop":
+            cnt, body = node[1], node[2]
+            if not body:
+                print("[!] Empty loop block skipped.")
+                continue
+            it = 0
+            try:
+                while cnt is None or it < cnt:
+                    it += 1
+                    loop_lbl = f"∞ #{it}" if cnt is None else f"{it}/{cnt}"
+                    sub_tag = f"{tag} | Loop {loop_lbl}"
+                    if not execute_routine_nodes(robot, cfg, body, sub_tag, auto_confirm=auto_confirm):
+                        return False
+            except KeyboardInterrupt:
+                robot.send_stop()
+                print("\n[!] Loop stopped by user.")
+                return False
+    return True
 
 
 def execute_step(robot: SandRobot, cfg: dict, raw_step: str, auto_confirm: bool = False) -> bool:
@@ -1407,7 +1533,8 @@ def cmd_routine_edit(name: str) -> None:
         steps = []
 
     print(f"\n=== Routine Builder: '{clean}' ===")
-    print("Type commands to append (e.g. 'draw zen', 'send-signal 0 pulse 500', 'wait-signal 0 high', 'write Hi', 'home').")
+    print("Type commands: 'draw zen', 'send-signal 0 pulse 500', 'wait-signal 0 high', 'write Hi', 'home'")
+    print("Loops: 'loop' ... 'end' (infinite) | 'repeat 3' ... 'end' | or one-liner 'loop draw zen'")
     print("Builder commands: show | del <#> | move <from> <to> | clear | save | cancel")
     print_routine_steps(clean, steps)
 
@@ -1422,6 +1549,11 @@ def cmd_routine_edit(name: str) -> None:
         low = line.lower()
         parts = low.split()
         if low in ("save", "done"):
+            try:
+                compile_routine_tree(steps)
+            except ValueError as exc:
+                print(f"[!] {exc} (fix or add 'end' before saving)")
+                continue
             path = save_routine(clean, steps)
             print(f"Saved {len(steps)} step(s) to {path}")
             return
@@ -1463,10 +1595,19 @@ def cmd_routine_run(robot: SandRobot, cfg: dict, name: str, loops_arg: str = "1"
         print(f"[!] Routine '{name}' is empty.")
         return
 
+    try:
+        nodes = compile_routine_tree(steps)
+    except ValueError as exc:
+        print(f"[!] Routine syntax error: {exc}")
+        return
+
     infinite = loops_arg.lower() in ("loop", "inf", "forever")
     loops = 1 if infinite else max(1, int(loops_arg))
     print_routine_steps(name, steps)
-    print(f"Repeat: {'FOREVER (Ctrl+C to stop)' if infinite else f'{loops}x'}")
+    if not infinite and loops > 1:
+        print(f"Outer repeat: {loops}x")
+    elif infinite:
+        print("Outer repeat: FOREVER (Ctrl+C to stop)")
 
     if not skip_confirm:
         ans = input("Press Enter to RUN routine (anything else cancels): ").strip().lower()
@@ -1477,13 +1618,11 @@ def cmd_routine_run(robot: SandRobot, cfg: dict, name: str, loops_arg: str = "1"
     run_idx = 0
     while infinite or run_idx < loops:
         run_idx += 1
-        tag = f"Pass {run_idx}" + ("" if infinite else f"/{loops}")
+        tag = f"Pass {run_idx}" if infinite else (f"Pass {run_idx}/{loops}" if loops > 1 else name)
         print(f"\n=== Running '{name}' ({tag}) ===")
-        for idx, step in enumerate(steps, 1):
-            print(f"\n[{tag} | Step {idx}/{len(steps)}] {step}")
-            if not execute_step(robot, cfg, step, auto_confirm=True):
-                print(f"[!] Routine '{name}' stopped at step {idx}.")
-                return
+        if not execute_routine_nodes(robot, cfg, nodes, tag, auto_confirm=True):
+            print(f"[!] Routine '{name}' stopped.")
+            return
     print(f"\n[OK] Routine '{name}' finished!")
 
 
@@ -1518,6 +1657,8 @@ Commands:
   routine list              List all saved routines
   routine delete <name>     Delete a saved routine
   run <name> [loops|loop]   Run a saved routine (alias: routine run <name>)
+  loop <cmd> / repeat N <cmd>  Repeat a single command infinitely or N times
+  (Inside routines: use 'loop' ... 'end' or 'repeat N' ... 'end' blocks!)
   list                      List built-in Japanese sand art patterns
   preview <pattern>         Render ASCII preview & stats (or text:<msg> / file:<path>)
   draw <pattern>            Preview, confirm, and draw on the sand board
@@ -1820,6 +1961,18 @@ def main() -> int:
             elif op == "run" and len(parts) >= 2:
                 loops_arg = parts[2] if len(parts) >= 3 else "1"
                 cmd_routine_run(robot, cfg, parts[1], loops_arg=loops_arg)
+            elif op in ("loop", "repeat", "for"):
+                try:
+                    parsed = _parse_loop_header(raw)
+                except ValueError as exc:
+                    print(f"Error: {exc}")
+                    continue
+                if parsed and parsed[0] == "inline" and parsed[2]:
+                    cnt, sub_cmd = parsed[1], parsed[2]
+                    nodes = [("loop", cnt, [("step", sub_cmd)])]
+                    execute_routine_nodes(robot, cfg, nodes, "CLI", auto_confirm=True)
+                else:
+                    print("Usage: loop <cmd>  or  repeat <N> <cmd>  (use multi-line 'loop'..'end' inside 'routine new <name>')")
             elif op == "reconnect":
                 ok = robot.start_bridge()
                 print("Bridge listening on 50002/50003!" if ok else f"Still failed: {robot.bridge_error}")
