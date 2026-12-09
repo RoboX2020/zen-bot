@@ -2,7 +2,7 @@
 
 ur5e drawing japanese zen sand art (*karesansui*), cursive calligraphy, hearts, spirals, and keyboard wasd jogging from a mac over ethernet.
 
-works completely in **manual + local mode** — so even if someone locked automatic mode / remote control behind a password u don't know, this still works fine using the **External Control** URCap. zero external pip packages needed (just python stdlib).
+works completely in **manual + local mode** — so even if someone locked automatic mode / remote control behind a password u don't know, this still works fine using the **External Control** URCap. zero external pip packages needed on mac (just python stdlib). on windows, double-click `setup.bat` and it installs the one thing windows is missing for you.
 
 ---
 
@@ -14,6 +14,28 @@ works completely in **manual + local mode** — so even if someone locked automa
 - `sand_bridge.py` — firewall-friendly `/usr/bin/python3` tcp server (`50002` + `50003`) with a 16-slot urscript ring buffer so curves don't stutter or throw `C204A6`
 - `ur5e_wasd.py` + `extctrl_bridge.py` — standalone keyboard wasd + wrist rotation jogger (tkinter gui if ur python has tk 8.6+, otherwise `--cli`)
 - `wasd_rtde.script` — backup urscript if u ever want `--mode rtde` without External Control
+
+---
+
+## windows quickstart (one click)
+
+running this on a windows laptop instead of a mac:
+
+1. **double-click `setup.bat`** in this folder. it finds python (or installs python 3.12 for you), then installs `windows-curses` - the only package the code needs, since windows python doesn't ship the `curses` terminal library. safe to double-click again if anything was half-finished.
+2. **plug the ur5e into the laptop's ethernet port** and put the laptop on the robot's subnet:
+   - open **Control Panel → Network and Sharing Center → Change adapter settings**
+   - right-click the ethernet adapter → **Properties** → **Internet Protocol Version 4 (TCP/IPv4)** → **Properties**
+   - pick **Use the following IP address**: IP `192.168.1.100`, subnet mask `255.255.255.0` (keep it on the same subnet as the robot ip shown on the pendant under **Settings → System → Network**, e.g. `192.168.1.103`)
+   - sanity check: open **Command Prompt** and `ping 192.168.1.103`
+3. **do the one-time teach pendant setup** in [section 2](#2-teach-pendant-setup-one-time) below - same steps on any laptop.
+4. **run it** from this folder in Command Prompt or PowerShell:
+   ```bat
+   py -3 sand_art.py
+   ```
+   (if `py` isn't found, use `python sand_art.py`. want to test without the robot first? `py -3 sand_art.py --dry-run`)
+5. the **first time it runs, windows defender firewall pops up** asking about python - click **Allow access** (private networks is enough) so the robot can reach ports `50002`/`50003`. that's the windows version of the mac firewall note in section 3.
+
+everything else (calibrate, preview, draw, jog, wasd) works exactly like the mac steps below. for the wasd keyboard gui (`ur5e_wasd.py`), tkinter comes with the python.org installer - if the gui won't open, use `py -3 ur5e_wasd.py --cli`.
 
 ---
 
