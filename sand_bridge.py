@@ -49,6 +49,7 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
   global wy = 0.0
   global wz = 0.0
   global stop_req = False
+  global free_req = False
   global conn_alive = True
 
   thread rx_worker():
@@ -79,8 +80,17 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
           break
         end
         cmd = d[1]
-        if (cmd > 3.5):
+        if (cmd > 4.5):
           enter_critical
+          free_req = (cmd < 5.5)
+          vel_mode = False
+          q_count = 0
+          q_head = 0
+          q_tail = 0
+          exit_critical
+        elif (cmd > 3.5):
+          enter_critical
+          free_req = False
           vel_mode = False
           if (q_count < CAP):
             bcmd[q_tail] = 4.0
@@ -95,6 +105,7 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
           exit_critical
         elif (cmd > 2.5):
           enter_critical
+          free_req = False
           stop_req = True
           vel_mode = False
           q_count = 0
@@ -144,11 +155,13 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
 
   th = run rx_worker()
   moving_vel = False
+  in_freedrive = False
 
   while (conn_alive):
     do_stop = False
     do_vel = False
     do_wp = False
+    do_free = False
     lcmd = 0.0
     lx = 0.0
     ly = 0.0
@@ -189,14 +202,24 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
       lrx = wx
       lry = wy
       lrz = wz
+    elif (free_req):
+      do_free = True
     end
     exit_critical
 
     if (do_stop):
+      if (in_freedrive):
+        end_freedrive_mode()
+        in_freedrive = False
+      end
       stopl(1.5)
       moving_vel = False
       sleep(0.03)
     elif (do_wp):
+      if (in_freedrive):
+        end_freedrive_mode()
+        in_freedrive = False
+      end
       if (moving_vel):
         stopl(1.5)
         moving_vel = False
@@ -215,9 +238,27 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
         movel(p[lx, ly, lz, lrx, lry, lrz], la, lv, 0, lr)
       end
     elif (do_vel):
+      if (in_freedrive):
+        end_freedrive_mode()
+        in_freedrive = False
+      end
       moving_vel = True
       speedl([lx, ly, lz, lrx, lry, lrz], 0.8, 0.04)
+    elif (do_free):
+      if (moving_vel):
+        stopl(1.5)
+        moving_vel = False
+      end
+      if (not in_freedrive):
+        freedrive_mode()
+        in_freedrive = True
+      end
+      sleep(0.03)
     else:
+      if (in_freedrive):
+        end_freedrive_mode()
+        in_freedrive = False
+      end
       if (moving_vel):
         stopl(1.5)
         moving_vel = False
@@ -227,6 +268,9 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
   end
 
   kill th
+  if (in_freedrive):
+    end_freedrive_mode()
+  end
   stopl(1.5)
   socket_close("sand")
 end
@@ -277,6 +321,12 @@ def main() -> int:
                     queue.clear()
                     state["mode"] = "speedl"
                     state["vel"] = [float(x) for x in msg.get("vel", [0.0] * 6)[:6]]
+                elif cmd == "freedrive":
+                    queue.clear()
+                    state["mode"] = "freedrive"
+                    state["vel"] = [0.0] * 6
+                elif cmd == "end_freedrive":
+                    state["mode"] = "end_freedrive"
                 elif cmd == "enqueue":
                     for wp in msg.get("waypoints", []):
                         queue.append((2, [float(x) for x in wp[:9]]))
@@ -357,6 +407,11 @@ def main() -> int:
                                 elif state["mode"] == "speedl":
                                     v = state["vel"]
                                     vals = (1, v[0], v[1], v[2], v[3], v[4], v[5], 0.0, 0.0, 0.0)
+                                elif state["mode"] == "freedrive":
+                                    vals = (5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                                elif state["mode"] == "end_freedrive":
+                                    vals = (6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                                    state["mode"] = "idle"
                                 elif queue:
                                     qcmd, wp = queue.popleft()
                                     vals = (qcmd, wp[0], wp[1], wp[2], wp[3], wp[4], wp[5], wp[6], wp[7], wp[8])

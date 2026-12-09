@@ -247,6 +247,16 @@ class SandRobot:
             return
         self._bridge_send({"cmd": "stop"})
 
+    def start_freedrive(self) -> None:
+        if self.dry_run:
+            return
+        self._bridge_send({"cmd": "freedrive"})
+
+    def end_freedrive(self) -> None:
+        if self.dry_run:
+            return
+        self._bridge_send({"cmd": "end_freedrive"})
+
     def set_digital_out(self, pin_code: int, state: bool) -> None:
         if self.dry_run:
             bit = pin_code if pin_code < 10 else (pin_code - 2 if pin_code < 20 else pin_code - 4)
@@ -372,6 +382,7 @@ def default_config() -> dict:
         "mirror": False,         # True to flip horizontally if needed
         "home_pose": None,       # optional [x, y, z, rx, ry, rz] home position
         "auto_home": True,       # return to home_pose after drawing completes
+        "positions": {},         # named waypoints: name -> [x, y, z, rx, ry, rz]
     }
 
 
@@ -643,6 +654,58 @@ def print_board(cfg: dict) -> None:
         print(f"  Home         : X={hp[0]*1000:+.2f}  Y={hp[1]*1000:+.2f}  Z={hp[2]*1000:+.2f} mm (auto-return={'ON' if cfg.get('auto_home', True) else 'OFF'})")
     else:
         print("  Home         : Not set (run 'set-home')")
+    pos_map = cfg.get("positions") or {}
+    if pos_map:
+        print(f"  Waypoints    : {len(pos_map)} saved ({', '.join(sorted(pos_map))})")
+
+
+def run_freedrive_capture(robot: SandRobot, prompt_label: str = "Move robot by hand") -> Optional[Tuple[float, ...]]:
+    """Enable UR5e Freedrive so user can position the arm by hand, then capture on Enter."""
+    bridge_ok = robot.dry_run or (robot.bridge_listening and robot.motion_connected)
+    if not bridge_ok and not robot.dry_run:
+        # Try starting/waiting briefly; if unavailable, still allow pendant Freedrive capture
+        if robot.bridge_listening or robot.start_bridge():
+            with robot.lock:
+                bridge_ok = robot.motion_connected
+
+    if bridge_ok:
+        robot.start_freedrive()
+        print(f"\n[FREEDRIVE ON] {prompt_label}")
+        print("  Move the robot arm freely with your hand!")
+    else:
+        print(f"\n[FREEDRIVE] {prompt_label}")
+        print("  (External Control not playing — hold the Freedrive button on Teach Pendant to move by hand.)")
+
+    stop_disp = threading.Event()
+
+    def _show_live() -> None:
+        while not stop_disp.is_set():
+            with robot.lock:
+                t = robot.tcp_actual
+            sys.stdout.write(
+                f"\r  Live TCP: X={t[0]*1000:+.1f}  Y={t[1]*1000:+.1f}  Z={t[2]*1000:+.1f} mm  "
+                f"Ori=({t[3]:+.2f},{t[4]:+.2f},{t[5]:+.2f})  [Enter=SAVE, c=Cancel] "
+            )
+            sys.stdout.flush()
+            time.sleep(0.1)
+
+    t_disp = threading.Thread(target=_show_live, daemon=True)
+    t_disp.start()
+    captured: Optional[Tuple[float, ...]] = None
+    try:
+        ans = input().strip().lower()
+        if ans not in ("c", "cancel", "q"):
+            with robot.lock:
+                captured = robot.tcp_actual
+    except (EOFError, KeyboardInterrupt):
+        captured = None
+    finally:
+        stop_disp.set()
+        t_disp.join(timeout=0.3)
+        print()
+        if bridge_ok:
+            robot.end_freedrive()
+    return captured
 
 
 def normalize_corner_key(raw: str) -> Optional[str]:
@@ -660,13 +723,17 @@ def capture_pose_prompt(robot: SandRobot, label: str, existing: Optional[List[fl
             tcp = robot.tcp_actual
         ans = input(
             f"  [{label}] Live TCP=({tcp[0]*1000:+.1f}, {tcp[1]*1000:+.1f}, {tcp[2]*1000:+.1f} mm).\n"
-            f"    Enter=capture live, 'j'=jog, 'x y z'=manual mm, 'c'=cancel: "
+            f"    Enter=capture live, 'j'=jog, 'f'=freedrive (hand), 'x y z'=manual mm, 'c'=cancel: "
         ).strip()
         low = ans.lower()
         if low == "":
             return [float(x) for x in tcp]
         if low == "j":
-            res = run_terminal_jog(robot, f"Move to {label} at sand surface")
+            res = run_terminal_jog(robot, f"Move to {label}")
+            if res is not None:
+                return [float(x) for x in res]
+        elif low in ("f", "free", "freedrive"):
+            res = run_freedrive_capture(robot, f"Move to {label}")
             if res is not None:
                 return [float(x) for x in res]
         elif low == "c":
@@ -680,7 +747,7 @@ def capture_pose_prompt(robot: SandRobot, label: str, existing: Optional[List[fl
                     return [x, y, z, float(ori[0]), float(ori[1]), float(ori[2])]
                 except ValueError:
                     pass
-            print("    Invalid input. Press Enter, 'j', 'c', or enter 'X Y Z' in mm.")
+            print("    Invalid input. Press Enter, 'j', 'f', 'c', or enter 'X Y Z' in mm.")
 
 
 def _reference_draw_z(cfg: dict) -> float:
@@ -697,12 +764,18 @@ def _edit_z_settings(robot: SandRobot, cfg: dict) -> None:
         cur_cfg = f"FIXED {cfg['z_fixed']*1000:.2f} mm" if cfg.get("z_fixed") is not None else "CORNER PLANE"
         z_mode = input(
             f"\nDraw Z ({cur_cfg}, live Z={cur_z_mm:+.1f} mm):\n"
-            f"  [Enter]=keep, 'j'=jog to Z, 'here'=use live Z, 'auto'=corner plane, or Z in mm: "
+            f"  [Enter]=keep, 'j'=jog, 'f'=freedrive, 'here'=use live Z, 'auto'=corner plane, or Z in mm: "
         ).strip().lower()
         if z_mode == "":
             break
         if z_mode == "j":
             res = run_terminal_jog(robot, "Jog Z to sand surface (Q/E up/down, Enter=set draw Z)")
+            if res is not None:
+                cfg["z_fixed"] = float(res[2])
+                print(f"  -> Draw Z set to {cfg['z_fixed']*1000:.2f} mm")
+                break
+        elif z_mode in ("f", "free", "freedrive"):
+            res = run_freedrive_capture(robot, "Move stylus to sand surface")
             if res is not None:
                 cfg["z_fixed"] = float(res[2])
                 print(f"  -> Draw Z set to {cfg['z_fixed']*1000:.2f} mm")
@@ -726,7 +799,7 @@ def _edit_z_settings(robot: SandRobot, cfg: dict) -> None:
 
     ref_z = _reference_draw_z(cfg)
     lift_in = input(
-        f"Travel lift clearance above draw Z in mm [{cfg['z_lift_m']*1000:.0f}] ('j'=jog to clearance height): "
+        f"Travel lift clearance above draw Z in mm [{cfg['z_lift_m']*1000:.0f}] ('j'=jog, 'f'=freedrive): "
     ).strip().lower()
     if lift_in == "j":
         res = run_terminal_jog(robot, f"Jog Z above draw height ({ref_z*1000:.1f} mm), Enter=set lift")
@@ -734,6 +807,15 @@ def _edit_z_settings(robot: SandRobot, cfg: dict) -> None:
             lift_m = float(res[2]) - ref_z
             if lift_m < 0.002:
                 print(f"  [!] Jogged Z ({res[2]*1000:.1f} mm) is not above draw Z ({ref_z*1000:.1f} mm); keeping {cfg['z_lift_m']*1000:.1f} mm.")
+            else:
+                cfg["z_lift_m"] = lift_m
+                print(f"  -> Lift clearance set to +{cfg['z_lift_m']*1000:.1f} mm")
+    elif lift_in in ("f", "free", "freedrive"):
+        res = run_freedrive_capture(robot, f"Move arm above draw height ({ref_z*1000:.1f} mm)")
+        if res is not None:
+            lift_m = float(res[2]) - ref_z
+            if lift_m < 0.002:
+                print(f"  [!] Pose Z ({res[2]*1000:.1f} mm) is not above draw Z ({ref_z*1000:.1f} mm); keeping {cfg['z_lift_m']*1000:.1f} mm.")
             else:
                 cfg["z_lift_m"] = lift_m
                 print(f"  -> Lift clearance set to +{cfg['z_lift_m']*1000:.1f} mm")
@@ -1116,6 +1198,116 @@ def cmd_goto(robot: SandRobot, cfg: dict, target: str) -> None:
     print("Arrived above target.")
 
 
+def _sanitize_pos_name(raw: str) -> str:
+    return "".join(ch for ch in raw.strip().lower() if ch.isalnum() or ch in ("-", "_"))
+
+
+def cmd_list_positions(cfg: dict) -> None:
+    pos_map = cfg.get("positions") or {}
+    if not pos_map:
+        print("No saved waypoints yet. Run 'save-pos <name> [jog|free|here]' to save one.")
+        return
+    print("\nSaved waypoints (move with 'move <name>'):")
+    for name in sorted(pos_map):
+        p = pos_map[name]
+        print(
+            f"  {name:<16} X={p[0]*1000:+.1f}  Y={p[1]*1000:+.1f}  Z={p[2]*1000:+.1f} mm  "
+            f"Ori=({p[3]:+.2f},{p[4]:+.2f},{p[5]:+.2f})"
+        )
+
+
+def cmd_save_position(robot: SandRobot, cfg: dict, parts: List[str]) -> None:
+    if len(parts) < 2:
+        print("Usage: save-pos <name> [jog|free|here]")
+        return
+    name = _sanitize_pos_name(parts[1])
+    if not name:
+        print("Invalid position name.")
+        return
+    mode = parts[2].lower() if len(parts) >= 3 else ""
+    positions = cfg.setdefault("positions", {})
+    existing = positions.get(name)
+
+    pose: Optional[List[float]] = None
+    if mode == "here":
+        with robot.lock:
+            pose = [float(x) for x in robot.tcp_actual]
+    elif mode == "jog":
+        res = run_terminal_jog(robot, f"Jog to waypoint '{name}' (Enter=save)")
+        if res is not None:
+            pose = [float(x) for x in res]
+    elif mode in ("f", "free", "freedrive"):
+        res = run_freedrive_capture(robot, f"Move arm by hand to waypoint '{name}'")
+        if res is not None:
+            pose = [float(x) for x in res]
+    elif not mode:
+        pose = capture_pose_prompt(robot, f"Waypoint '{name}'", existing)
+    else:
+        print("Usage: save-pos <name> [jog|free|here]")
+        return
+
+    if pose is None:
+        print("Cancelled.")
+        return
+    positions[name] = pose
+    save_config(cfg)
+    print(f"Saved waypoint '{name}': ({pose[0]*1000:+.1f}, {pose[1]*1000:+.1f}, {pose[2]*1000:+.1f} mm). Move there with: move {name}")
+
+
+def cmd_move_position(robot: SandRobot, cfg: dict, raw_name: str, speed_mm_s: Optional[float] = None) -> bool:
+    name = _sanitize_pos_name(raw_name)
+    if name == "home":
+        return cmd_home(robot, cfg)
+    positions = cfg.get("positions") or {}
+    if name not in positions:
+        print(f"[!] Waypoint '{raw_name}' not found. Run 'positions' to list saved waypoints.")
+        return False
+    if not ensure_bridge_ready(robot):
+        return False
+
+    p = positions[name]
+    target_xyz = (float(p[0]), float(p[1]), float(p[2]))
+    rx, ry, rz = float(p[3]), float(p[4]), float(p[5])
+    tv = max(0.005, min(0.22, speed_mm_s / 1000.0)) if speed_mm_s is not None else float(cfg["travel_speed_mps"])
+    acc = max(0.80, float(cfg["accel_mps2"]))
+
+    with robot.lock:
+        cur = robot.tcp_actual
+    prev = (float(cur[0]), float(cur[1]), float(cur[2]))
+    wps: List[List[float]] = []
+    for pt in sp._subdivide_3d(prev, target_xyz, max_seg_m=0.025):
+        wps.append([pt[0], pt[1], pt[2], rx, ry, rz, tv, acc, 0.0])
+    if not wps:
+        wps.append([target_xyz[0], target_xyz[1], target_xyz[2], rx, ry, rz, tv, acc, 0.0])
+
+    print(f"Moving to '{name}' ({target_xyz[0]*1000:+.1f}, {target_xyz[1]*1000:+.1f}, {target_xyz[2]*1000:+.1f} mm)...")
+    if robot.dry_run:
+        print(f"[OK] Arrived at '{name}' (dry run).")
+        return True
+    try:
+        robot.enqueue_waypoints(wps)
+        robot.queue_done_ev.wait(timeout=30.0)
+        still_since: Optional[float] = None
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            with robot.lock:
+                spd = math.sqrt(sum(v * v for v in robot.tcp_speed[:3]))
+            if spd < 0.002:
+                if still_since is None:
+                    still_since = time.time()
+                elif time.time() - still_since >= 0.35:
+                    break
+            else:
+                still_since = None
+            time.sleep(0.05)
+        print(f"[OK] Arrived at '{name}'!")
+        return True
+    except KeyboardInterrupt:
+        robot.send_stop()
+        print("\n[!] Move aborted — sent stopl(1.5).")
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Digital I/O (Standard DO/DI 0-7, Configurable CO/CI 0-7, Tool TO/TI 0-1)
 # ---------------------------------------------------------------------------
@@ -1487,6 +1679,9 @@ def execute_step(robot: SandRobot, cfg: dict, raw_step: str, auto_confirm: bool 
             return False
     if op == "home":
         return cmd_home(robot, cfg)
+    if op in ("move", "moveto", "wp") and len(parts) >= 2:
+        spd_arg = float(parts[2]) if len(parts) >= 3 else None
+        return cmd_move_position(robot, cfg, parts[1], speed_mm_s=spd_arg)
     if op == "goto" and len(parts) == 2:
         cmd_goto(robot, cfg, parts[1].lower())
         return True
@@ -1642,17 +1837,22 @@ def print_help() -> None:
 Commands:
   status                    Show live robot state, TCP pose, and bridge status
   jog                       Terminal WASD/QE jogger (Enter captures pose)
+  free / freedrive          Freely move the robot arm by hand (Enter locks arm)
   calibrate                 2-corner rectangle calibration (edit 1, 2, both, or Z)
   set-corner <1|2|bl|tr>    Edit/capture Corner 1 (BL) or Corner 2 (TR)
   edit-corner <1|2|bl|tr>   Alias for set-corner
-  set-z [jog|here|auto|mm]  Set draw Z ('jog', 'here', 'auto' plane, or mm)
+  set-z [jog|free|here|auto|mm]  Set draw Z ('jog', 'free', 'here', 'auto', or mm)
   set-z-offset <mm>         Fine Z depth tweak in mm (e.g. -2 to dig deeper)
-  set-lift <jog|mm>         Safe travel lift above sand ('jog' or mm)
+  set-lift <jog|free|mm>    Safe travel lift above sand ('jog', 'free', or mm)
   set-margin <mm>           Safety margin inside tray edges in mm (default 15)
   set-speed <draw> [travel] Set draw & travel speeds in mm/s (default 50, 90)
-  set-home [jog|here|clear] Set home pose (robot returns here after drawing)
+  set-home [jog|free|here|clear] Set home pose (robot returns here after drawing)
   auto-home <on|off>        Toggle automatic return to home after drawing
   home                      Move safely to the saved home position
+  save-pos <name> [jog|free|here] Save a named waypoint (also: set-pos, wp-save)
+  move <name> [speed_mm_s]  Move straight to a saved waypoint (works in routines too!)
+  positions                 List all saved waypoints (also: waypoints)
+  del-pos <name>            Delete a saved waypoint
   rotate <0|90|180|270>     Rotate drawing orientation on the board
   mirror <on|off>           Flip drawing horizontally if needed
   board                     Show calibrated tray coordinates and settings
@@ -1759,6 +1959,8 @@ def main() -> int:
                 print_board(cfg)
             elif op == "jog":
                 run_terminal_jog(robot, "Manual WASD/QE Jog")
+            elif op in ("free", "freedrive"):
+                run_freedrive_capture(robot, "Free movement (hand-guiding)")
             elif op == "calibrate":
                 cmd_calibrate(robot, cfg)
             elif op in ("set-corner", "edit-corner") and len(parts) == 2:
@@ -1787,6 +1989,12 @@ def main() -> int:
                         continue
                     cfg["z_fixed"] = float(res[2])
                     print(f"Draw Z locked to jogged TCP Z = {cfg['z_fixed']*1000:.2f} mm")
+                elif val in ("f", "free", "freedrive"):
+                    res = run_freedrive_capture(robot, "Move stylus to sand surface")
+                    if res is None:
+                        continue
+                    cfg["z_fixed"] = float(res[2])
+                    print(f"Draw Z locked to TCP Z = {cfg['z_fixed']*1000:.2f} mm")
                 elif val == "here":
                     with robot.lock:
                         cfg["z_fixed"] = float(robot.tcp_actual[2])
@@ -1812,6 +2020,17 @@ def main() -> int:
                         lift_m = float(res[2]) - ref_z
                         if lift_m < 0.002:
                             print(f"Jogged Z ({res[2]*1000:.1f} mm) is not above draw Z ({ref_z*1000:.1f} mm).")
+                        else:
+                            cfg["z_lift_m"] = lift_m
+                            save_config(cfg)
+                            print(f"Lift clearance = +{cfg['z_lift_m']*1000:.1f} mm")
+                elif parts[1].lower() in ("f", "free", "freedrive"):
+                    ref_z = _reference_draw_z(cfg)
+                    res = run_freedrive_capture(robot, f"Move arm above draw height ({ref_z*1000:.1f} mm)")
+                    if res is not None:
+                        lift_m = float(res[2]) - ref_z
+                        if lift_m < 0.002:
+                            print(f"Pose Z ({res[2]*1000:.1f} mm) is not above draw Z ({ref_z*1000:.1f} mm).")
                         else:
                             cfg["z_lift_m"] = lift_m
                             save_config(cfg)
@@ -1849,8 +2068,15 @@ def main() -> int:
                         save_config(cfg)
                         hp = cfg["home_pose"]
                         print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+                elif arg in ("f", "free", "freedrive"):
+                    res = run_freedrive_capture(robot, "Move arm by hand to HOME position")
+                    if res is not None:
+                        cfg["home_pose"] = [float(x) for x in res]
+                        save_config(cfg)
+                        hp = cfg["home_pose"]
+                        print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
                 elif not arg:
-                    ans = input("Set HOME — [Enter]=live TCP, 'j'=jog, 'clear'=disable, 'c'=cancel: ").strip().lower()
+                    ans = input("Set HOME — [Enter]=live TCP, 'j'=jog, 'f'=freedrive, 'clear'=disable, 'c'=cancel: ").strip().lower()
                     if ans == "c":
                         continue
                     if ans == "clear":
@@ -1864,6 +2090,13 @@ def main() -> int:
                             save_config(cfg)
                             hp = cfg["home_pose"]
                             print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+                    elif ans in ("f", "free", "freedrive"):
+                        res = run_freedrive_capture(robot, "Move arm by hand to HOME position")
+                        if res is not None:
+                            cfg["home_pose"] = [float(x) for x in res]
+                            save_config(cfg)
+                            hp = cfg["home_pose"]
+                            print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
                     else:
                         with robot.lock:
                             cfg["home_pose"] = [float(x) for x in robot.tcp_actual]
@@ -1871,7 +2104,7 @@ def main() -> int:
                         hp = cfg["home_pose"]
                         print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
                 else:
-                    print("Usage: set-home [jog|here|clear]")
+                    print("Usage: set-home [jog|free|here|clear]")
             elif op == "auto-home" and len(parts) == 2:
                 val = parts[1].lower()
                 if val in ("on", "true", "1", "yes"):
@@ -1885,6 +2118,21 @@ def main() -> int:
                 print(f"Auto-home after drawing: {'ON' if cfg['auto_home'] else 'OFF'}")
             elif op == "home":
                 cmd_home(robot, cfg)
+            elif op in ("save-pos", "set-pos", "save-waypoint", "wp-save"):
+                cmd_save_position(robot, cfg, parts)
+            elif op in ("move", "moveto", "wp") and len(parts) >= 2:
+                spd_arg = float(parts[2]) if len(parts) >= 3 else None
+                cmd_move_position(robot, cfg, parts[1], speed_mm_s=spd_arg)
+            elif op in ("positions", "waypoints", "pos-list"):
+                cmd_list_positions(cfg)
+            elif op in ("del-pos", "rm-pos") and len(parts) == 2:
+                pname = _sanitize_pos_name(parts[1])
+                if pname in (cfg.get("positions") or {}):
+                    del cfg["positions"][pname]
+                    save_config(cfg)
+                    print(f"Deleted waypoint '{pname}'.")
+                else:
+                    print(f"Waypoint '{parts[1]}' not found.")
             elif op == "rotate" and len(parts) == 2:
                 try:
                     deg = int(parts[1]) % 360
@@ -1919,6 +2167,7 @@ def main() -> int:
                 else:
                     for rname, cnt in items:
                         print(f"  {rname:<12} ({cnt} step(s))")
+                cmd_list_positions(cfg)
             elif op == "preview" and len(parts) >= 2:
                 if parts[1].lower() in ("write", "calligraphy") and len(parts) >= 3:
                     cmd_write(robot, cfg, raw.split(None, 2)[2], preview_only=True)

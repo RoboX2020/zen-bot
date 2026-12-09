@@ -88,12 +88,20 @@ sand> set-speed 50 90       # draw 50 mm/s, travel 90 mm/s
 sand> board                 # print current corners, dimensions, z, home
 ```
 
-### home position (auto-return after drawing)
+### home position & custom waypoints (using jog OR hand-guided freedrive!)
+anywhere it asks to position the arm (`calibrate`, `set-corner`, `set-z`, `set-lift`, `set-home`, `save-pos`), u can press **`'j'`** to jog OR **`'f'`** for **freedrive** (grab the arm and move it with your hand, press `Enter` to lock & save!).
+
 ```text
-sand> set-home jog          # jog to where u want the arm parked, press Enter
-# or: set-home here | set-home clear
+sand> free                  # turn on freedrive anytime, move robot by hand, Enter to lock
+sand> set-home free         # move by hand to home position (or: set-home jog | set-home here)
 sand> auto-home on          # automatically lifts clear and returns home when done
 sand> home                  # go home manually anytime
+
+sand> save-pos pick free    # save any custom waypoint (uses 'free', 'jog', or 'here')
+sand> save-pos park jog
+sand> positions             # list all saved waypoints
+sand> move pick             # move straight to 'pick' (also works inside routines!)
+sand> del-pos pick          # delete a waypoint
 ```
 
 ### built-in jog controls (`jog` or `'j'` in calibration)
