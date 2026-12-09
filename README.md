@@ -171,12 +171,13 @@ sand> mirror on         # on / off
 
 if u want it to draw multiple things in a row and talk to an arduino/plc/external button over the ur5e control box pins (`DO0-7` / `DI0-7`, or `CO0-7` / `CI0-7`, `TO0-1` / `TI0-1`):
 
-### test pins directly
+### test pins directly (or use the hardcoded pin-3 handshake!)
 ```text
 sand> io                          # print live DI/DO pin states
-sand> send-signal 0 pulse 500     # pulse DO0 HIGH for 500ms then LOW (default if just 'send-signal 0')
-sand> send-signal 0 high          # set DO0 HIGH (or 'low')
-sand> wait-signal 0 high          # pause until DI0 goes HIGH (also supports: low, rising, falling, or timeout in sec)
+sand> handshake                   # sends 500ms done pulse to DO3, then waits for DI3 HIGH (aliases: signal, sync, next)
+sand> send-signal 3 pulse 500     # pulse any DO pin HIGH for 500ms then LOW
+sand> send-signal 3 high          # set DO3 HIGH (or 'low')
+sand> wait-signal 3 high          # pause until DI3 goes HIGH (also: low, rising, falling)
 sand> wait 2.5                    # sleep 2.5s
 ```
 
@@ -187,11 +188,9 @@ sand> routine new my_show
 add[my_show]> draw rake
 add[my_show]> loop
 add[my_show]> draw zen
-add[my_show]> send-signal 0 pulse 500
-add[my_show]> wait-signal 0 high
+add[my_show]> handshake
 add[my_show]> draw pitchfork
-add[my_show]> send-signal 0 pulse 500
-add[my_show]> wait-signal 0 high
+add[my_show]> handshake
 add[my_show]> end
 add[my_show]> save
 ```
@@ -203,13 +202,13 @@ sand> repeat 3 draw heart
 sand> loop draw zen
 ```
 
-run it anytime (from the prompt or straight from terminal):
+run it anytime (saved routines also show up in `list` and work with both `run` and `draw`):
 ```text
-sand> routine list
+sand> list                        # shows all patterns AND saved routines
 sand> routine show my_show
-sand> run my_show              # runs once
-sand> run my_show 3            # repeats 3 times
-sand> run my_show loop         # repeats forever until Ctrl+C
+sand> run my_show                 # or: draw my_show
+sand> run my_show 3               # repeats 3 times
+sand> run my_show loop            # repeats forever until Ctrl+C
 ```
 or from zsh: `python3 sand_art.py --run my_show`
 

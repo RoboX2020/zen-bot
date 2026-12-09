@@ -1446,6 +1446,13 @@ def execute_routine_nodes(
     return True
 
 
+def cmd_handshake(robot: SandRobot) -> bool:
+    """Hardcoded single command: send done pulse to DO3, then wait for DI3 HIGH."""
+    if not cmd_send_signal(robot, ["send-signal", "3", "pulse", "500"]):
+        return False
+    return cmd_wait_signal(robot, ["wait-signal", "3", "high"])
+
+
 def execute_step(robot: SandRobot, cfg: dict, raw_step: str, auto_confirm: bool = False) -> bool:
     """Execute one drawing/IO/motion command. Returns True if succeeded, False on abort/error."""
     raw = raw_step.strip()
@@ -1463,6 +1470,8 @@ def execute_step(robot: SandRobot, cfg: dict, raw_step: str, auto_confirm: bool 
     if op in ("write", "calligraphy"):
         txt = raw.split(None, 1)[1] if len(parts) >= 2 else ""
         return cmd_write(robot, cfg, txt, preview_only=False, auto_confirm=auto_confirm)
+    if op in ("handshake", "sync", "signal", "next"):
+        return cmd_handshake(robot)
     if op in ("send-signal", "send", "set-do", "do"):
         return cmd_send_signal(robot, parts)
     if op in ("wait-signal", "wait-in", "wait-di", "recv", "receive-signal"):
@@ -1533,7 +1542,7 @@ def cmd_routine_edit(name: str) -> None:
         steps = []
 
     print(f"\n=== Routine Builder: '{clean}' ===")
-    print("Type commands: 'draw zen', 'send-signal 0 pulse 500', 'wait-signal 0 high', 'write Hi', 'home'")
+    print("Type commands: 'draw zen', 'handshake' (DO3->DI3), 'write Hi', 'home'")
     print("Loops: 'loop' ... 'end' (infinite) | 'repeat 3' ... 'end' | or one-liner 'loop draw zen'")
     print("Builder commands: show | del <#> | move <from> <to> | clear | save | cancel")
     print_routine_steps(clean, steps)
@@ -1556,6 +1565,7 @@ def cmd_routine_edit(name: str) -> None:
                 continue
             path = save_routine(clean, steps)
             print(f"Saved {len(steps)} step(s) to {path}")
+            print(f"Run it with: run {clean}   (or: draw {clean})")
             return
         if low == "cancel":
             print("Cancelled without saving.")
@@ -1648,6 +1658,7 @@ Commands:
   board                     Show calibrated tray coordinates and settings
   goto <bl|br|tr|tl|center> Safely move above corner/center at lift height
   io                        Show live Digital Input (DI) & Output (DO) pin states
+  handshake                 Send done pulse on DO3, then wait for DI3 HIGH (aliases: signal, sync, next)
   send-signal <pin> [mode] [ms]  Send DO signal: pulse (default 500ms), high, or low
   wait-signal <pin> [mode] [s]   Wait for DI signal: high (default), low, rising, falling
   wait <seconds>            Pause between commands
@@ -1656,12 +1667,12 @@ Commands:
   routine show <name>       Print steps in a saved routine
   routine list              List all saved routines
   routine delete <name>     Delete a saved routine
-  run <name> [loops|loop]   Run a saved routine (alias: routine run <name>)
+  run <name> [loops|loop]   Run a saved routine (or 'draw <name>')
   loop <cmd> / repeat N <cmd>  Repeat a single command infinitely or N times
   (Inside routines: use 'loop' ... 'end' or 'repeat N' ... 'end' blocks!)
-  list                      List built-in Japanese sand art patterns
+  list                      List patterns AND saved routines
   preview <pattern>         Render ASCII preview & stats (or text:<msg> / file:<path>)
-  draw <pattern>            Preview, confirm, and draw on the sand board
+  draw <pattern|routine>    Draw a pattern OR run a saved routine on the sand board
   write [text]              Write custom text in cursive calligraphy (alias: calligraphy)
   reconnect                 Re-bind ports 50002/50003 after closing ur5e_wasd.py
   stop                      Immediately send stopl(1.5) & clear queue
@@ -1699,8 +1710,14 @@ def main() -> int:
             elif parts and parts[0] in ("write", "calligraphy") and len(parts) > 1:
                 cmd_write(robot, cfg, " ".join(parts[1:]), preview_only=True)
             elif parts and parts[0] == "list":
+                print("\nAvailable patterns:")
                 for k, (desc, _) in sp.PATTERNS.items():
                     print(f"  {k:<12} {desc}")
+                items = list_routines()
+                if items:
+                    print("\nSaved routines (run with 'run <name>' or 'draw <name>'):")
+                    for rname, cnt in items:
+                        print(f"  {rname:<12} ({cnt} step(s))")
             elif parts and parts[0] == "status":
                 print_status(robot, cfg)
             elif parts and parts[0] == "board":
@@ -1895,13 +1912,29 @@ def main() -> int:
                     print(f"  {k:<12} {desc}")
                 print("  text:<msg>   Cursive calligraphy text")
                 print("  file:<path>  Custom normalized [0..1] strokes JSON")
+                items = list_routines()
+                print("\nSaved routines (run with 'run <name>' or 'draw <name>'):")
+                if not items:
+                    print("  (none yet — create one with 'routine new <name>')")
+                else:
+                    for rname, cnt in items:
+                        print(f"  {rname:<12} ({cnt} step(s))")
             elif op == "preview" and len(parts) >= 2:
                 if parts[1].lower() in ("write", "calligraphy") and len(parts) >= 3:
                     cmd_write(robot, cfg, raw.split(None, 2)[2], preview_only=True)
                 else:
                     cmd_preview(cfg, raw.split(None, 1)[1])
             elif op == "draw" and len(parts) >= 2:
-                cmd_draw(robot, cfg, raw.split(None, 1)[1])
+                target = raw.split(None, 1)[1].strip()
+                if (
+                    target not in sp.PATTERNS
+                    and not target.startswith(("text:", "file:"))
+                    and _sanitize_routine_name(target) == target
+                    and os.path.exists(routine_path(target))
+                ):
+                    cmd_routine_run(robot, cfg, target)
+                else:
+                    cmd_draw(robot, cfg, target)
             elif op in ("write", "calligraphy"):
                 inline_txt = raw.split(None, 1)[1] if len(parts) >= 2 else ""
                 cmd_write(robot, cfg, inline_txt, preview_only=False)
@@ -1909,6 +1942,8 @@ def main() -> int:
                 cmd_goto(robot, cfg, parts[1].lower())
             elif op == "io":
                 cmd_io(robot)
+            elif op in ("handshake", "sync", "signal", "next"):
+                cmd_handshake(robot)
             elif op in ("send-signal", "send", "set-do", "do"):
                 cmd_send_signal(robot, parts)
             elif op in ("wait-signal", "wait-in", "wait-di", "recv", "receive-signal"):
