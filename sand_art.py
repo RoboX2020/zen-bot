@@ -35,6 +35,7 @@ MOTION_PORT = 50003
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "board_config.json")
+ROUTINES_DIR = os.path.join(BASE_DIR, "routines")
 
 ROBOT_MODES = {
     -1: "NO_CONTROLLER",
@@ -106,6 +107,8 @@ class SandRobot:
         self.robot_mode = 7 if dry_run else -1
         self.safety_mode = 1 if dry_run else 0
         self.program_state = "PLAYING (DRY RUN)" if dry_run else "UNKNOWN"
+        self.di_bits = 0
+        self.do_bits = 0
 
         self.bridge_listening = False
         self.bridge_error = ""
@@ -244,6 +247,25 @@ class SandRobot:
             return
         self._bridge_send({"cmd": "stop"})
 
+    def set_digital_out(self, pin_code: int, state: bool) -> None:
+        if self.dry_run:
+            bit = pin_code if pin_code < 10 else (pin_code - 2 if pin_code < 20 else pin_code - 4)
+            with self.lock:
+                if state:
+                    self.do_bits |= (1 << bit)
+                else:
+                    self.do_bits &= ~(1 << bit)
+            return
+        self._bridge_send({"cmd": "set_do", "pin": pin_code, "state": bool(state)})
+
+    def get_digital_in(self, bit_idx: int) -> bool:
+        with self.lock:
+            return bool((self.di_bits >> bit_idx) & 1)
+
+    def get_digital_out(self, bit_idx: int) -> bool:
+        with self.lock:
+            return bool((self.do_bits >> bit_idx) & 1)
+
     def enqueue_waypoints(self, wps: List[List[float]]) -> None:
         self.queue_done_ev.clear()
         with self.lock:
@@ -289,12 +311,16 @@ class SandRobot:
                         q = struct.unpack_from("!6d", pkt, 252)
                         tcp = struct.unpack_from("!6d", pkt, 444)
                         spd = struct.unpack_from("!6d", pkt, 492)
+                        di = int(round(struct.unpack_from("!d", pkt, 684)[0]))
                         rm = int(round(struct.unpack_from("!d", pkt, 756)[0]))
                         sm = int(round(struct.unpack_from("!d", pkt, 812)[0]))
+                        do = int(round(struct.unpack_from("!d", pkt, 1044)[0])) if len(pkt) >= 1052 else 0
                         with self.lock:
                             self.q_actual = q
                             self.tcp_actual = tcp
                             self.tcp_speed = spd
+                            self.di_bits = di
+                            self.do_bits = do
                             self.robot_mode = rm
                             self.safety_mode = sm
             except Exception:
@@ -793,14 +819,20 @@ def resolve_pattern(arg: str, w_mm: float, h_mm: float) -> Tuple[str, List[sp.St
     raise KeyError(f"Unknown pattern '{arg}'. Run 'list' to see options.")
 
 
-def cmd_write(robot: SandRobot, cfg: dict, text: str = "", preview_only: bool = False) -> None:
+def cmd_write(
+    robot: SandRobot,
+    cfg: dict,
+    text: str = "",
+    preview_only: bool = False,
+    auto_confirm: bool = False,
+) -> bool:
     if not text.strip():
         text = input("Enter cursive text (use \\n for new line): ").strip()
     if not text:
         print("Cancelled (empty text).")
-        return
+        return False
     text = text.replace("\\n", "\n")
-    fl_ans = input("Add underline flourish? (y/N): ").strip().lower() if not preview_only else "n"
+    fl_ans = input("Add underline flourish? (y/N): ").strip().lower() if (not preview_only and not auto_confirm) else "n"
     flourish = fl_ans == "y"
 
     w_m, h_m = sp.board_dimensions(
@@ -813,7 +845,7 @@ def cmd_write(robot: SandRobot, cfg: dict, text: str = "", preview_only: bool = 
     strokes = cf.generate_cursive_strokes(text, w_eff_mm, h_eff_mm, flourish=flourish)
     if not strokes:
         print("No drawable strokes generated for that text.")
-        return
+        return False
 
     with robot.lock:
         cur_tcp = robot.tcp_actual
@@ -826,23 +858,27 @@ def cmd_write(robot: SandRobot, cfg: dict, text: str = "", preview_only: bool = 
         f"Lift: +{cfg['z_lift_m']*1000:.0f} mm"
     )
     if preview_only:
-        return
-    if not cfg.get("calibrated"):
-        ans = input("[!] Board has NOT been calibrated yet! Continue anyway? (y/N): ").strip().lower()
-        if ans != "y":
-            return
-    geom_warn = check_board_geometry(cfg)
-    if geom_warn:
-        print(f"[!] {geom_warn}")
-        ans = input("    Continue anyway? (y/N): ").strip().lower()
-        if ans != "y":
-            return
-    confirm = input("Type 'draw' or press Enter to WRITE (anything else cancels): ").strip().lower()
-    if confirm not in ("", "draw", "write", "y", "yes"):
-        print("Cancelled.")
-        return
-    if _execute_waypoints(robot, wps) and cfg.get("home_pose") and cfg.get("auto_home", True):
-        cmd_home(robot, cfg)
+        return True
+    if not auto_confirm:
+        if not cfg.get("calibrated"):
+            ans = input("[!] Board has NOT been calibrated yet! Continue anyway? (y/N): ").strip().lower()
+            if ans != "y":
+                return False
+        geom_warn = check_board_geometry(cfg)
+        if geom_warn:
+            print(f"[!] {geom_warn}")
+            ans = input("    Continue anyway? (y/N): ").strip().lower()
+            if ans != "y":
+                return False
+        confirm = input("Type 'draw' or press Enter to WRITE (anything else cancels): ").strip().lower()
+        if confirm not in ("", "draw", "write", "y", "yes"):
+            print("Cancelled.")
+            return False
+    ok = _execute_waypoints(robot, wps)
+    if ok and cfg.get("home_pose") and cfg.get("auto_home", True):
+        if not cmd_home(robot, cfg):
+            return False
+    return ok
 
 
 def cmd_preview(cfg: dict, pat_arg: str) -> Optional[Tuple[str, List[sp.Stroke2D], List[List[float]], Dict[str, float]]]:
@@ -871,17 +907,18 @@ def cmd_preview(cfg: dict, pat_arg: str) -> Optional[Tuple[str, List[sp.Stroke2D
     return label, strokes, wps, stats
 
 
-def cmd_draw(robot: SandRobot, cfg: dict, pat_arg: str) -> None:
-    if not cfg.get("calibrated"):
-        ans = input("[!] Board has NOT been calibrated yet! Continue anyway? (y/N): ").strip().lower()
-        if ans != "y":
-            return
-    geom_warn = check_board_geometry(cfg)
-    if geom_warn:
-        print(f"[!] {geom_warn}")
-        ans = input("    Two corners look identical/too close. Continue anyway? (y/N): ").strip().lower()
-        if ans != "y":
-            return
+def cmd_draw(robot: SandRobot, cfg: dict, pat_arg: str, auto_confirm: bool = False) -> bool:
+    if not auto_confirm:
+        if not cfg.get("calibrated"):
+            ans = input("[!] Board has NOT been calibrated yet! Continue anyway? (y/N): ").strip().lower()
+            if ans != "y":
+                return False
+        geom_warn = check_board_geometry(cfg)
+        if geom_warn:
+            print(f"[!] {geom_warn}")
+            ans = input("    Two corners look identical/too close. Continue anyway? (y/N): ").strip().lower()
+            if ans != "y":
+                return False
 
     w_m, h_m = sp.board_dimensions(
         cfg["corners"],
@@ -894,7 +931,7 @@ def cmd_draw(robot: SandRobot, cfg: dict, pat_arg: str) -> None:
         label, strokes = resolve_pattern(pat_arg, w_eff_mm, h_eff_mm)
     except Exception as exc:
         print(f"Error: {exc}")
-        return
+        return False
 
     with robot.lock:
         cur_tcp = robot.tcp_actual
@@ -907,15 +944,19 @@ def cmd_draw(robot: SandRobot, cfg: dict, pat_arg: str) -> None:
         f"Lift: +{cfg['z_lift_m']*1000:.0f} mm"
     )
 
-    confirm = input("Type 'draw' or press Enter to START (anything else cancels): ").strip().lower()
-    if confirm not in ("", "draw", "y", "yes"):
-        print("Cancelled.")
-        return
+    if not auto_confirm:
+        confirm = input("Type 'draw' or press Enter to START (anything else cancels): ").strip().lower()
+        if confirm not in ("", "draw", "y", "yes"):
+            print("Cancelled.")
+            return False
 
     if not ensure_bridge_ready(robot):
-        return
-    if _execute_waypoints(robot, wps) and cfg.get("home_pose") and cfg.get("auto_home", True):
-        cmd_home(robot, cfg)
+        return False
+    ok = _execute_waypoints(robot, wps)
+    if ok and cfg.get("home_pose") and cfg.get("auto_home", True):
+        if not cmd_home(robot, cfg):
+            return False
+    return ok
 
 
 def _execute_waypoints(robot: SandRobot, wps: List[List[float]]) -> bool:
@@ -969,13 +1010,13 @@ def _execute_waypoints(robot: SandRobot, wps: List[List[float]]) -> bool:
         return False
 
 
-def cmd_home(robot: SandRobot, cfg: dict) -> None:
+def cmd_home(robot: SandRobot, cfg: dict) -> bool:
     hp = cfg.get("home_pose")
     if not hp or len(hp) < 6:
         print("[!] Home position is not set. Run 'set-home' first.")
-        return
+        return False
     if not ensure_bridge_ready(robot):
-        return
+        return False
     with robot.lock:
         cur = robot.tcp_actual
     orient = cfg.get("orientation") or cfg["corners"]["bl"][3:6]
@@ -1006,7 +1047,7 @@ def cmd_home(robot: SandRobot, cfg: dict) -> None:
     print(f"Returning to HOME ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)...")
     if robot.dry_run:
         print("[OK] Arrived at HOME (dry run).")
-        return
+        return True
     try:
         robot.enqueue_waypoints(wps)
         robot.queue_done_ev.wait(timeout=30.0)
@@ -1024,9 +1065,11 @@ def cmd_home(robot: SandRobot, cfg: dict) -> None:
                 still_since = None
             time.sleep(0.05)
         print("[OK] Arrived at HOME!")
+        return True
     except KeyboardInterrupt:
         robot.send_stop()
         print("\n[!] Home move aborted — sent stopl(1.5).")
+        return False
 
 
 def cmd_goto(robot: SandRobot, cfg: dict, target: str) -> None:
@@ -1073,6 +1116,377 @@ def cmd_goto(robot: SandRobot, cfg: dict, target: str) -> None:
     print("Arrived above target.")
 
 
+# ---------------------------------------------------------------------------
+# Digital I/O (Standard DO/DI 0-7, Configurable CO/CI 0-7, Tool TO/TI 0-1)
+# ---------------------------------------------------------------------------
+
+def parse_out_pin(raw: str) -> Optional[Tuple[int, str]]:
+    s = raw.strip().lower()
+    if s.isdigit():
+        n = int(s)
+        if 0 <= n <= 7:
+            return (n, f"DO{n}")
+        return None
+    if s.startswith("do") and s[2:].isdigit():
+        n = int(s[2:])
+        if 0 <= n <= 7:
+            return (n, f"DO{n}")
+    if s.startswith("co") and s[2:].isdigit():
+        n = int(s[2:])
+        if 0 <= n <= 7:
+            return (10 + n, f"CO{n}")
+    if s.startswith("to") and s[2:].isdigit():
+        n = int(s[2:])
+        if 0 <= n <= 1:
+            return (20 + n, f"TO{n}")
+    return None
+
+
+def parse_in_pin(raw: str) -> Optional[Tuple[int, str]]:
+    s = raw.strip().lower()
+    if s.isdigit():
+        n = int(s)
+        if 0 <= n <= 7:
+            return (n, f"DI{n}")
+        return None
+    if s.startswith("di") and s[2:].isdigit():
+        n = int(s[2:])
+        if 0 <= n <= 7:
+            return (n, f"DI{n}")
+    if s.startswith("ci") and s[2:].isdigit():
+        n = int(s[2:])
+        if 0 <= n <= 7:
+            return (8 + n, f"CI{n}")
+    if s.startswith("ti") and s[2:].isdigit():
+        n = int(s[2:])
+        if 0 <= n <= 1:
+            return (16 + n, f"TI{n}")
+    return None
+
+
+def cmd_io(robot: SandRobot) -> None:
+    di_s = " ".join(f"{i}:{int(robot.get_digital_in(i))}" for i in range(8))
+    do_s = " ".join(f"{i}:{int(robot.get_digital_out(i))}" for i in range(8))
+    ci_s = " ".join(f"{i}:{int(robot.get_digital_in(8+i))}" for i in range(8))
+    co_s = " ".join(f"{i}:{int(robot.get_digital_out(8+i))}" for i in range(8))
+    print(f"Standard DI : {di_s}")
+    print(f"Standard DO : {do_s}")
+    print(f"Config   CI : {ci_s}")
+    print(f"Config   CO : {co_s}")
+
+
+def cmd_send_signal(robot: SandRobot, parts: List[str]) -> bool:
+    if len(parts) < 2:
+        print("Usage: send-signal <pin 0-7|do0|co0|to0> [pulse|high|low] [ms]")
+        return False
+    parsed = parse_out_pin(parts[1])
+    if parsed is None:
+        print(f"Invalid output pin '{parts[1]}'. Use 0-7 (or do0-7, co0-7, to0-1).")
+        return False
+    pin_code, label = parsed
+    mode = parts[2].lower() if len(parts) >= 3 else "pulse"
+    pulse_ms = int(float(parts[3])) if len(parts) >= 4 else 500
+
+    if not ensure_bridge_ready(robot):
+        return False
+    if mode in ("high", "1", "on", "true"):
+        robot.set_digital_out(pin_code, True)
+        print(f"[I/O] Sent HIGH -> {label}")
+        if not robot.dry_run:
+            time.sleep(0.08)
+        return True
+    if mode in ("low", "0", "off", "false"):
+        robot.set_digital_out(pin_code, False)
+        print(f"[I/O] Sent LOW  -> {label}")
+        if not robot.dry_run:
+            time.sleep(0.08)
+        return True
+    if mode == "pulse":
+        print(f"[I/O] Pulsing {label} HIGH for {pulse_ms} ms...")
+        robot.set_digital_out(pin_code, True)
+        try:
+            time.sleep(max(0.05, pulse_ms / 1000.0) if not robot.dry_run else min(0.2, pulse_ms / 1000.0))
+        finally:
+            robot.set_digital_out(pin_code, False)
+        if not robot.dry_run:
+            time.sleep(0.08)
+        print(f"[I/O] Pulse {label} complete.")
+        return True
+    print(f"Unknown signal mode '{mode}'. Use pulse, high, or low.")
+    return False
+
+
+def cmd_wait_signal(robot: SandRobot, parts: List[str]) -> bool:
+    if len(parts) < 2:
+        print("Usage: wait-signal <pin 0-7|di0|ci0|ti0> [high|low|rising|falling] [timeout_s]")
+        return False
+    parsed = parse_in_pin(parts[1])
+    if parsed is None:
+        print(f"Invalid input pin '{parts[1]}'. Use 0-7 (or di0-7, ci0-7, ti0-1).")
+        return False
+    bit_idx, label = parsed
+    mode = parts[2].lower() if len(parts) >= 3 else "high"
+    if mode not in ("high", "low", "rising", "falling", "1", "0"):
+        print(f"Unknown wait mode '{mode}'. Use high, low, rising, or falling.")
+        return False
+    timeout_s: Optional[float] = float(parts[3]) if len(parts) >= 4 else None
+
+    if robot.dry_run:
+        if sys.stdin.isatty():
+            input(f"[DRY RUN] Waiting for {label} ({mode}). Press Enter to simulate signal received (Ctrl+C to abort): ")
+        else:
+            print(f"[DRY RUN] Simulated {label} ({mode}) received.")
+        return True
+
+    print(f"[I/O] Waiting for {label} = {mode.upper()}... (Ctrl+C to cancel)")
+    t0 = time.time()
+    prev = robot.get_digital_in(bit_idx)
+    try:
+        while True:
+            cur = robot.get_digital_in(bit_idx)
+            if mode in ("high", "1") and cur:
+                print(f"[I/O] Received {label} = HIGH!")
+                return True
+            if mode in ("low", "0") and not cur:
+                print(f"[I/O] Received {label} = LOW!")
+                return True
+            if mode == "rising" and (not prev) and cur:
+                print(f"[I/O] Received {label} rising edge!")
+                return True
+            if mode == "falling" and prev and (not cur):
+                print(f"[I/O] Received {label} falling edge!")
+                return True
+            prev = cur
+            if timeout_s is not None and (time.time() - t0) >= timeout_s:
+                print(f"[!] Timeout after {timeout_s:.1f}s waiting for {label}.")
+                return False
+            time.sleep(0.02)
+    except KeyboardInterrupt:
+        print(f"\n[!] Cancelled wait on {label}.")
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Saved Command Routines (draw multiple drawings + I/O handshakes)
+# ---------------------------------------------------------------------------
+
+def _sanitize_routine_name(raw: str) -> str:
+    clean = "".join(ch for ch in raw.strip() if ch.isalnum() or ch in ("-", "_"))
+    return clean
+
+
+def routine_path(name: str) -> str:
+    clean = _sanitize_routine_name(name)
+    if not clean:
+        raise ValueError("Routine name must contain letters, numbers, '-' or '_'.")
+    os.makedirs(ROUTINES_DIR, exist_ok=True)
+    return os.path.join(ROUTINES_DIR, f"{clean}.json")
+
+
+def load_routine(name: str) -> List[str]:
+    path = routine_path(name)
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return [str(s) for s in data.get("steps", [])]
+
+
+def save_routine(name: str, steps: List[str]) -> str:
+    path = routine_path(name)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"name": _sanitize_routine_name(name), "steps": steps}, f, indent=2)
+    return path
+
+
+def list_routines() -> List[Tuple[str, int]]:
+    if not os.path.isdir(ROUTINES_DIR):
+        return []
+    out: List[Tuple[str, int]] = []
+    for fn in sorted(os.listdir(ROUTINES_DIR)):
+        if fn.endswith(".json"):
+            name = fn[:-5]
+            try:
+                out.append((name, len(load_routine(name))))
+            except Exception:
+                pass
+    return out
+
+
+def print_routine_steps(name: str, steps: List[str]) -> None:
+    print(f"\nRoutine '{name}' ({len(steps)} step(s)):")
+    if not steps:
+        print("  (empty)")
+        return
+    for idx, st in enumerate(steps, 1):
+        print(f"  {idx:2d}. {st}")
+
+
+def execute_step(robot: SandRobot, cfg: dict, raw_step: str, auto_confirm: bool = False) -> bool:
+    """Execute one drawing/IO/motion command. Returns True if succeeded, False on abort/error."""
+    raw = raw_step.strip()
+    if not raw or raw.startswith("#"):
+        return True
+    try:
+        parts = shlex.split(raw)
+    except ValueError as exc:
+        print(f"Parse error in '{raw}': {exc}")
+        return False
+    op = parts[0].lower()
+
+    if op == "draw" and len(parts) >= 2:
+        return cmd_draw(robot, cfg, raw.split(None, 1)[1], auto_confirm=auto_confirm)
+    if op in ("write", "calligraphy"):
+        txt = raw.split(None, 1)[1] if len(parts) >= 2 else ""
+        return cmd_write(robot, cfg, txt, preview_only=False, auto_confirm=auto_confirm)
+    if op in ("send-signal", "send", "set-do", "do"):
+        return cmd_send_signal(robot, parts)
+    if op in ("wait-signal", "wait-in", "wait-di", "recv", "receive-signal"):
+        return cmd_wait_signal(robot, parts)
+    if op in ("wait", "sleep") and len(parts) == 2:
+        secs = max(0.0, float(parts[1]))
+        print(f"[WAIT] Sleeping {secs:.1f}s... (Ctrl+C to abort)")
+        try:
+            time.sleep(secs if not robot.dry_run else min(0.3, secs))
+            return True
+        except KeyboardInterrupt:
+            print("\n[!] Wait aborted.")
+            return False
+    if op == "home":
+        return cmd_home(robot, cfg)
+    if op == "goto" and len(parts) == 2:
+        cmd_goto(robot, cfg, parts[1].lower())
+        return True
+    if op == "auto-home" and len(parts) == 2:
+        val = parts[1].lower()
+        if val in ("on", "true", "1", "yes"):
+            cfg["auto_home"] = True
+        elif val in ("off", "false", "0", "no"):
+            cfg["auto_home"] = False
+        else:
+            print(f"Invalid auto-home value: {parts[1]}")
+            return False
+        save_config(cfg)
+        print(f"Auto-home: {'ON' if cfg['auto_home'] else 'OFF'}")
+        return True
+    if op == "set-speed" and len(parts) >= 2:
+        cfg["draw_speed_mps"] = max(0.005, min(0.22, float(parts[1]) / 1000.0))
+        if len(parts) >= 3:
+            cfg["travel_speed_mps"] = max(0.010, min(0.22, float(parts[2]) / 1000.0))
+        save_config(cfg)
+        print(f"Speed: draw={cfg['draw_speed_mps']*1000:.0f} mm/s, travel={cfg['travel_speed_mps']*1000:.0f} mm/s")
+        return True
+    if op == "set-z-offset" and len(parts) == 2:
+        cfg["z_offset_m"] = float(parts[1]) / 1000.0
+        save_config(cfg)
+        print(f"Z offset = {cfg['z_offset_m']*1000:+.2f} mm")
+        return True
+    if op == "rotate" and len(parts) == 2:
+        deg = int(parts[1]) % 360
+        if deg in (0, 90, 180, 270):
+            cfg["rotate_deg"] = deg
+            save_config(cfg)
+            print(f"Rotation = {deg}°")
+            return True
+    if op == "mirror" and len(parts) == 2:
+        cfg["mirror"] = parts[1].lower() in ("on", "true", "1", "yes")
+        save_config(cfg)
+        print(f"Mirror = {'ON' if cfg['mirror'] else 'OFF'}")
+        return True
+
+    print(f"[!] Unsupported routine step: '{raw}'")
+    return False
+
+
+def cmd_routine_edit(name: str) -> None:
+    clean = _sanitize_routine_name(name)
+    if not clean:
+        print("Invalid routine name.")
+        return
+    try:
+        steps = load_routine(clean) if os.path.exists(routine_path(clean)) else []
+    except Exception:
+        steps = []
+
+    print(f"\n=== Routine Builder: '{clean}' ===")
+    print("Type commands to append (e.g. 'draw zen', 'send-signal 0 pulse 500', 'wait-signal 0 high', 'write Hi', 'home').")
+    print("Builder commands: show | del <#> | move <from> <to> | clear | save | cancel")
+    print_routine_steps(clean, steps)
+
+    while True:
+        try:
+            line = input(f"add[{clean}]> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            return
+        if not line:
+            continue
+        low = line.lower()
+        parts = low.split()
+        if low in ("save", "done"):
+            path = save_routine(clean, steps)
+            print(f"Saved {len(steps)} step(s) to {path}")
+            return
+        if low == "cancel":
+            print("Cancelled without saving.")
+            return
+        if low == "show":
+            print_routine_steps(clean, steps)
+        elif low == "clear":
+            steps.clear()
+            print("Cleared.")
+        elif parts[0] == "del" and len(parts) == 2 and parts[1].isdigit():
+            idx = int(parts[1]) - 1
+            if 0 <= idx < len(steps):
+                removed = steps.pop(idx)
+                print(f"Removed #{idx+1}: {removed}")
+            else:
+                print("Index out of range.")
+        elif parts[0] == "move" and len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            i_from, i_to = int(parts[1]) - 1, int(parts[2]) - 1
+            if 0 <= i_from < len(steps) and 0 <= i_to < len(steps):
+                item = steps.pop(i_from)
+                steps.insert(i_to, item)
+                print_routine_steps(clean, steps)
+            else:
+                print("Index out of range.")
+        else:
+            steps.append(line)
+            print(f"  + {len(steps):2d}. {line}")
+
+
+def cmd_routine_run(robot: SandRobot, cfg: dict, name: str, loops_arg: str = "1", skip_confirm: bool = False) -> None:
+    try:
+        steps = load_routine(name)
+    except FileNotFoundError:
+        print(f"[!] Routine '{name}' not found. Run 'routine list' to see saved routines.")
+        return
+    if not steps:
+        print(f"[!] Routine '{name}' is empty.")
+        return
+
+    infinite = loops_arg.lower() in ("loop", "inf", "forever")
+    loops = 1 if infinite else max(1, int(loops_arg))
+    print_routine_steps(name, steps)
+    print(f"Repeat: {'FOREVER (Ctrl+C to stop)' if infinite else f'{loops}x'}")
+
+    if not skip_confirm:
+        ans = input("Press Enter to RUN routine (anything else cancels): ").strip().lower()
+        if ans not in ("", "y", "yes", "run"):
+            print("Cancelled.")
+            return
+
+    run_idx = 0
+    while infinite or run_idx < loops:
+        run_idx += 1
+        tag = f"Pass {run_idx}" + ("" if infinite else f"/{loops}")
+        print(f"\n=== Running '{name}' ({tag}) ===")
+        for idx, step in enumerate(steps, 1):
+            print(f"\n[{tag} | Step {idx}/{len(steps)}] {step}")
+            if not execute_step(robot, cfg, step, auto_confirm=True):
+                print(f"[!] Routine '{name}' stopped at step {idx}.")
+                return
+    print(f"\n[OK] Routine '{name}' finished!")
+
+
 def print_help() -> None:
     print(
         """
@@ -1094,6 +1508,16 @@ Commands:
   mirror <on|off>           Flip drawing horizontally if needed
   board                     Show calibrated tray coordinates and settings
   goto <bl|br|tr|tl|center> Safely move above corner/center at lift height
+  io                        Show live Digital Input (DI) & Output (DO) pin states
+  send-signal <pin> [mode] [ms]  Send DO signal: pulse (default 500ms), high, or low
+  wait-signal <pin> [mode] [s]   Wait for DI signal: high (default), low, rising, falling
+  wait <seconds>            Pause between commands
+  routine new <name>        Create or edit a saved command list (also: routine edit)
+  routine add <name> <cmd>  Append one command to a saved routine
+  routine show <name>       Print steps in a saved routine
+  routine list              List all saved routines
+  routine delete <name>     Delete a saved routine
+  run <name> [loops|loop]   Run a saved routine (alias: routine run <name>)
   list                      List built-in Japanese sand art patterns
   preview <pattern>         Render ASCII preview & stats (or text:<msg> / file:<path>)
   draw <pattern>            Preview, confirm, and draw on the sand board
@@ -1110,6 +1534,7 @@ def main() -> int:
     parser.add_argument("--ip", default=DEFAULT_IP, help=f"UR5e IPv4 address (default: {DEFAULT_IP})")
     parser.add_argument("--dry-run", action="store_true", help="Run without connecting to a real robot")
     parser.add_argument("--cmd", help="Run a single command non-interactively (e.g. 'preview zen')")
+    parser.add_argument("--run", help="Run a saved routine directly by name")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -1141,6 +1566,9 @@ def main() -> int:
                 print_board(cfg)
             else:
                 print(f"Unsupported --cmd: {args.cmd}")
+            return 0
+        if args.run:
+            cmd_routine_run(robot, cfg, args.run, loops_arg="1", skip_confirm=False)
             return 0
 
         print("UR5e Japanese Sand Art CLI (type 'help' for commands)")
@@ -1338,6 +1766,60 @@ def main() -> int:
                 cmd_write(robot, cfg, inline_txt, preview_only=False)
             elif op == "goto" and len(parts) == 2:
                 cmd_goto(robot, cfg, parts[1].lower())
+            elif op == "io":
+                cmd_io(robot)
+            elif op in ("send-signal", "send", "set-do", "do"):
+                cmd_send_signal(robot, parts)
+            elif op in ("wait-signal", "wait-in", "wait-di", "recv", "receive-signal"):
+                cmd_wait_signal(robot, parts)
+            elif op in ("wait", "sleep") and len(parts) == 2:
+                execute_step(robot, cfg, raw, auto_confirm=True)
+            elif op in ("routine", "seq"):
+                sub = parts[1].lower() if len(parts) >= 2 else "list"
+                if sub in ("list", "ls"):
+                    items = list_routines()
+                    if not items:
+                        print("No saved routines yet. Run 'routine new <name>' to create one.")
+                    else:
+                        print("\nSaved routines:")
+                        for rname, cnt in items:
+                            print(f"  {rname:<20} ({cnt} steps)")
+                elif sub in ("new", "edit", "create") and len(parts) >= 3:
+                    cmd_routine_edit(parts[2])
+                elif sub == "add" and len(parts) >= 4:
+                    rname = _sanitize_routine_name(parts[2])
+                    step_txt = raw.split(None, 3)[3]
+                    existing = load_routine(rname) if os.path.exists(routine_path(rname)) else []
+                    existing.append(step_txt)
+                    save_routine(rname, existing)
+                    print(f"Added to '{rname}' (#{len(existing)}): {step_txt}")
+                elif sub == "show" and len(parts) >= 3:
+                    try:
+                        print_routine_steps(parts[2], load_routine(parts[2]))
+                    except FileNotFoundError:
+                        print(f"Routine '{parts[2]}' not found.")
+                elif sub in ("delete", "del", "rm") and len(parts) >= 3:
+                    try:
+                        p = routine_path(parts[2])
+                        os.remove(p)
+                        print(f"Deleted routine '{parts[2]}'.")
+                    except FileNotFoundError:
+                        print(f"Routine '{parts[2]}' not found.")
+                elif sub == "run" and len(parts) >= 3:
+                    loops_arg = parts[3] if len(parts) >= 4 else "1"
+                    cmd_routine_run(robot, cfg, parts[2], loops_arg=loops_arg)
+                else:
+                    print("Usage: routine <new|edit|add|show|list|delete|run> <name> ...")
+            elif op == "routines":
+                items = list_routines()
+                if not items:
+                    print("No saved routines yet. Run 'routine new <name>' to create one.")
+                else:
+                    for rname, cnt in items:
+                        print(f"  {rname:<20} ({cnt} steps)")
+            elif op == "run" and len(parts) >= 2:
+                loops_arg = parts[2] if len(parts) >= 3 else "1"
+                cmd_routine_run(robot, cfg, parts[1], loops_arg=loops_arg)
             elif op == "reconnect":
                 ok = robot.start_bridge()
                 print("Bridge listening on 50002/50003!" if ok else f"Still failed: {robot.bridge_error}")

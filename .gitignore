@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 .DS_Store
 board_config.json
+routines/*.json
+!routines/example_handshake.json

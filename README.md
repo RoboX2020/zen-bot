@@ -164,7 +164,48 @@ sand> mirror on         # on / off
 
 ---
 
-## 6. standalone wasd keyboard controller (`ur5e_wasd.py`)
+## 6. routines / multi-drawing playlists + digital i/o handshakes
+
+if u want it to draw multiple things in a row and talk to an arduino/plc/external button over the ur5e control box pins (`DO0-7` / `DI0-7`, or `CO0-7` / `CI0-7`, `TO0-1` / `TI0-1`):
+
+### test pins directly
+```text
+sand> io                          # print live DI/DO pin states
+sand> send-signal 0 pulse 500     # pulse DO0 HIGH for 500ms then LOW (default if just 'send-signal 0')
+sand> send-signal 0 high          # set DO0 HIGH (or 'low')
+sand> wait-signal 0 high          # pause until DI0 goes HIGH (also supports: low, rising, falling, or timeout in sec)
+sand> wait 2.5                    # sleep 2.5s
+```
+
+### build, save & run a routine
+```text
+sand> routine new my_show
+add[my_show]> draw rake
+add[my_show]> draw zen
+add[my_show]> send-signal 0 pulse 500
+add[my_show]> wait-signal 0 high
+add[my_show]> write Hello
+add[my_show]> send-signal 0 pulse 500
+add[my_show]> home
+add[my_show]> save
+```
+*(inside `add[...]>` you can also run `show`, `del <#>`, `move <from> <to>`, `clear`, `cancel`.)*
+
+run it anytime (from the prompt or straight from terminal):
+```text
+sand> routine list
+sand> routine show my_show
+sand> run my_show              # runs once
+sand> run my_show 3            # repeats 3 times
+sand> run my_show loop         # repeats forever until Ctrl+C
+```
+or from zsh: `python3 sand_art.py --run my_show`
+
+*(note: an `example_handshake` routine is already included in `routines/example_handshake.json` — run `routine show example_handshake` to inspect it.)*
+
+---
+
+## 7. standalone wasd keyboard controller (`ur5e_wasd.py`)
 
 if u just want full 6-dof manual keyboard driving (including wrist orientation `U/O/I/K/J/L`, base/tool frame toggle `T`, hold/step toggle `M`):
 
@@ -177,7 +218,7 @@ python3 ur5e_wasd.py --cli
 
 ---
 
-## troubleshooting
+## 8. troubleshooting
 
 - **`Connection refused` on `192.168.1.100:50002`:** start `sand_art.py` first, wait for `listen=YES`, then hit **Stop → Play** on the pendant.
 - **Port `50002` busy:** `ur5e_wasd.py` is still open. close it (`ESC`), then run `reconnect` in `sand_art.py`.

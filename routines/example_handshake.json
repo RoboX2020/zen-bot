@@ -1,0 +1,12 @@
+{
+  "name": "example_handshake",
+  "steps": [
+    "draw rake",
+    "draw zen",
+    "send-signal 0 pulse 500",
+    "wait-signal 0 high",
+    "draw heart",
+    "send-signal 0 pulse 500",
+    "home"
+  ]
+}

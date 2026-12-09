@@ -28,6 +28,7 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
   end
 
   global CAP = 16
+  global bcmd = {z16}
   global bx = {z16}
   global by = {z16}
   global bz = {z16}
@@ -78,7 +79,21 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
           break
         end
         cmd = d[1]
-        if (cmd > 2.5):
+        if (cmd > 3.5):
+          enter_critical
+          vel_mode = False
+          if (q_count < CAP):
+            bcmd[q_tail] = 4.0
+            bx[q_tail] = d[2]
+            by[q_tail] = d[3]
+            q_tail = q_tail + 1
+            if (q_tail >= CAP):
+              q_tail = 0
+            end
+            q_count = q_count + 1
+          end
+          exit_critical
+        elif (cmd > 2.5):
           enter_critical
           stop_req = True
           vel_mode = False
@@ -90,6 +105,7 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
           enter_critical
           vel_mode = False
           if (q_count < CAP):
+            bcmd[q_tail] = 2.0
             bx[q_tail] = d[2]
             by[q_tail] = d[3]
             bz[q_tail] = d[4]
@@ -133,6 +149,7 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
     do_stop = False
     do_vel = False
     do_wp = False
+    lcmd = 0.0
     lx = 0.0
     ly = 0.0
     lz = 0.0
@@ -149,6 +166,7 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
       stop_req = False
     elif (q_count > 0):
       do_wp = True
+      lcmd = bcmd[q_head]
       lx = bx[q_head]
       ly = by[q_head]
       lz = bz[q_head]
@@ -183,7 +201,19 @@ SCRIPT_TEMPLATE = """def sand_extctrl():
         stopl(1.5)
         moving_vel = False
       end
-      movel(p[lx, ly, lz, lrx, lry, lrz], la, lv, 0, lr)
+      if (lcmd > 3.5):
+        pin = floor(lx + 0.5)
+        val = (ly > 0.5)
+        if (pin < 10):
+          set_standard_digital_out(pin, val)
+        elif (pin < 20):
+          set_configurable_digital_out(pin - 10, val)
+        else:
+          set_tool_digital_out(pin - 20, val)
+        end
+      else:
+        movel(p[lx, ly, lz, lrx, lry, lrz], la, lv, 0, lr)
+      end
     elif (do_vel):
       moving_vel = True
       speedl([lx, ly, lz, lrx, lry, lrz], 0.8, 0.04)
@@ -249,7 +279,11 @@ def main() -> int:
                     state["vel"] = [float(x) for x in msg.get("vel", [0.0] * 6)[:6]]
                 elif cmd == "enqueue":
                     for wp in msg.get("waypoints", []):
-                        queue.append([float(x) for x in wp[:9]])
+                        queue.append((2, [float(x) for x in wp[:9]]))
+                elif cmd == "set_do":
+                    pin = float(msg.get("pin", 0))
+                    val = 1.0 if msg.get("state") else 0.0
+                    queue.append((4, [pin, val, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
                 elif cmd == "clear_queue":
                     queue.clear()
         stop_ev.set()
@@ -324,8 +358,8 @@ def main() -> int:
                                     v = state["vel"]
                                     vals = (1, v[0], v[1], v[2], v[3], v[4], v[5], 0.0, 0.0, 0.0)
                                 elif queue:
-                                    wp = queue.popleft()
-                                    vals = (2, wp[0], wp[1], wp[2], wp[3], wp[4], wp[5], wp[6], wp[7], wp[8])
+                                    qcmd, wp = queue.popleft()
+                                    vals = (qcmd, wp[0], wp[1], wp[2], wp[3], wp[4], wp[5], wp[6], wp[7], wp[8])
                                     rem = len(queue)
                                     emit("wp_progress", remaining=rem)
                                     if rem == 0:
