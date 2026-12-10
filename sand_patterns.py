@@ -6,7 +6,7 @@ and Unicode Braille terminal preview.
 
 import json
 import math
-from typing import Callable, Dict, List, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 Point2D = Tuple[float, float]
 Stroke2D = List[Point2D]
