@@ -9,6 +9,9 @@ works completely in **manual + local mode** — so even if someone locked automa
 ## what's in here
 
 - `sand_art.py` — main terminal cli (calibrate 2 corners + z height, jog, ascii preview, draw shapes, write cursive, auto return home)
+- `sand_gui.py` — tkinter gui: every cli command as a button, block-style routine builder, jog pad + keyboard jog, io toggles, live console. runs on the simulator by default, or on the real robot with `--ip`
+- `sand_view3d.py` + `assets/ur5e/` — solid 3d view of the arm using the official universal robots ur5e meshes (trimesh + pyglet) (bsd-3, see `assets/ur5e/README.md`). drag to orbit, wheel to zoom. falls back to a built-in wireframe view if those aren't installed
+- `sand_sim.py` + `ur5e_kinematics.py` — simulator backend (real waypoint queue + timing on the actual command path) and ur5e fk/ik from the official dh parameters
 - `sand_patterns.py` — 15 sand art patterns + aspect-ratio-safe 2-corner rectangle mapper + smooth blend-safe waypoint builder
 - `cursive_font.py` — continuous-stroke cursive calligraphy generator (`a-z`, `A-Z`, `0-9`, punctuation, multiline wrap)
 - `sand_bridge.py` — firewall-friendly `/usr/bin/python3` tcp server (`50002` + `50003`) with a 16-slot urscript ring buffer so curves don't stutter or throw `C204A6`
@@ -36,6 +39,23 @@ running this on a windows laptop instead of a mac:
 5. the **first time it runs, windows defender firewall pops up** asking about python - click **Allow access** (private networks is enough) so the robot can reach ports `50002`/`50003`. that's the windows version of the mac firewall note in section 3.
 
 everything else (calibrate, preview, draw, jog, wasd) works exactly like the mac steps below. for the wasd keyboard gui (`ur5e_wasd.py`), tkinter comes with the python.org installer - if the gui won't open, use `py -3 ur5e_wasd.py --cli`.
+
+---
+
+## gui + 3d simulator (no robot needed)
+
+want to try everything without the arm plugged in, or watch a solid 3d ur5e mirror what the real arm is doing:
+
+```bat
+py -3 -m pip install trimesh "pyglet<2" numpy
+py -3 sand_gui.py
+```
+
+(on mac: `python3 -m pip install trimesh "pyglet<2" numpy` then `python3 sand_gui.py`.)
+
+the gui opens a control panel with every command from the cli as a button, a block-coding tab for building routines out of steps (draw, write, move, io, loops), a jog pad (hold the buttons, or use the arrow keys + pgup/pgdn), and a console that runs any typed command. the 3d window shows the official ur5e model doing exactly what the robot would do, including the sand trail as it draws. drag to orbit, scroll to zoom, right-drag to pan.
+
+point it at the real robot instead with `py -3 sand_gui.py --ip 192.168.1.103`. if those aren't installed the gui still works, just with a simple wireframe view instead of the 3d model.
 
 ---
 

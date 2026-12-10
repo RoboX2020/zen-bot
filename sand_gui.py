@@ -212,12 +212,28 @@ class SandGui:
         main.add(left, weight=3)
         main.add(right, weight=2)
 
-        self.arm_view = ArmView(left, self)
-        self.arm_view.canvas.pack(fill=tk.BOTH, expand=True)
+        # Prefer the solid 3D sim view (pybullet + official UR5e meshes);
+        # fall back to the built-in wireframe if pybullet/assets are missing.
+        self.view3d_active = False
+        self.view = None
+        if sim_mode:
+            try:
+                from sand_view3d import SimView3D
+                self.view = SimView3D(self)
+                self.view3d_active = True
+            except Exception as exc:
+                print(f"3D sim view unavailable ({exc}); using built-in wireframe view")
+        if self.view is None:
+            self.view = ArmView(left, self)
+            self.view.canvas.pack(fill=tk.BOTH, expand=True)
         view_bar = ttk.Frame(left)
         view_bar.pack(fill=tk.X)
-        ttk.Button(view_bar, text="<", width=3, command=lambda: self.rotate_view(-8)).pack(side=tk.LEFT)
-        ttk.Button(view_bar, text=">", width=3, command=lambda: self.rotate_view(8)).pack(side=tk.LEFT)
+        if self.view3d_active:
+            ttk.Label(view_bar, text="3D view: separate window (drag = orbit, wheel = zoom)",
+                      foreground="#666666").pack(side=tk.LEFT)
+        else:
+            ttk.Button(view_bar, text="<", width=3, command=lambda: self.rotate_view(-8)).pack(side=tk.LEFT)
+            ttk.Button(view_bar, text=">", width=3, command=lambda: self.rotate_view(8)).pack(side=tk.LEFT)
         ttk.Button(view_bar, text="Clear trail", command=self.clear_trail).pack(side=tk.LEFT, padx=6)
         ttk.Button(view_bar, text="STOP", command=self.emergency_stop).pack(side=tk.RIGHT)
 
@@ -269,12 +285,14 @@ class SandGui:
     # -- view ---------------------------------------------------------------
 
     def rotate_view(self, deg: float) -> None:
-        self.arm_view.az += math.radians(deg)
-        self.arm_view.draw()
+        if isinstance(self.view, ArmView):
+            self.view.az += math.radians(deg)
+            self.view.draw()
 
     def clear_trail(self) -> None:
         self.trail.clear()
-        self.arm_view.draw()
+        if isinstance(self.view, ArmView):
+            self.view.draw()
 
     def draw_z(self) -> float:
         cfg = self.cfg
@@ -397,7 +415,12 @@ class SandGui:
                     self.trail = self.trail[-MAX_TRAIL_POINTS // 2:]
 
         self._update_status(tcp)
-        self.arm_view.draw()
+        if self.view is not None:
+            try:
+                self.view.draw()
+            except Exception as exc:
+                print(f"3D view stopped ({exc}); the control panel keeps working")
+                self.view = None
         self._update_do_lights()
         self.root.after(66, self._ui_tick)
 
@@ -854,6 +877,11 @@ class SandGui:
     def on_close(self) -> None:
         try:
             self.robot.stop()
+        except Exception:
+            pass
+        try:
+            if self.view is not None and hasattr(self.view, "close"):
+                self.view.close()
         except Exception:
             pass
         self.root.destroy()
