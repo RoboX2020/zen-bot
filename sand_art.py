@@ -2011,6 +2011,347 @@ def print_help(topic: str | None = None) -> None:
         print(f"  ({section}) {sig:<30} {desc}{alias_note}")
 
 
+def dispatch_command(robot: SandRobot, cfg: dict, raw: str) -> bool:
+    """Parse and execute one command line. Returns False only when the user asked to quit.
+
+    Shared by the CLI loop and the GUI console, so both behave identically.
+    """
+    try:
+        parts = shlex.split(raw)
+    except ValueError as exc:
+        print(f"Parse error: {exc}")
+        return True
+    op = parts[0].lower()
+
+    if op in ("quit", "exit", "q"):
+        return False
+    if op in ("help", "?", "commands", "cmds"):
+        print_help(" ".join(parts[1:]) if len(parts) >= 2 else None)
+    elif op == "status":
+        print_status(robot, cfg)
+    elif op == "board":
+        print_board(cfg)
+    elif op == "jog":
+        run_terminal_jog(robot, "Manual WASD/QE Jog")
+    elif op in ("free", "freedrive"):
+        run_freedrive_capture(robot, "Free movement (hand-guiding)")
+    elif op == "calibrate":
+        cmd_calibrate(robot, cfg)
+    elif op in ("set-corner", "edit-corner") and len(parts) == 2:
+        key = normalize_corner_key(parts[1])
+        if key is None:
+            print("Usage: set-corner <1|2|bl|tr>")
+            return True
+        label = "Corner 1 (BL)" if key == "bl" else "Corner 2 (TR)"
+        pose = capture_pose_prompt(robot, label, cfg["corners"][key])
+        if pose is not None:
+            cfg["corners"][key] = pose
+            if key == "bl" or cfg.get("orientation") is None:
+                cfg["orientation"] = pose[3:6]
+            cfg["calibrated"] = True
+            save_config(cfg)
+            print(f"Updated {label}: ({pose[0]*1000:+.1f}, {pose[1]*1000:+.1f}, {pose[2]*1000:+.1f} mm)")
+    elif op == "set-z":
+        if len(parts) == 1:
+            _edit_z_settings(robot, cfg)
+            save_config(cfg)
+            return True
+        val = parts[1].lower()
+        if val == "jog":
+            res = run_terminal_jog(robot, "Jog Z to sand surface (Q/E up/down, Enter=set draw Z)")
+            if res is None:
+                return True
+            cfg["z_fixed"] = float(res[2])
+            print(f"Draw Z locked to jogged TCP Z = {cfg['z_fixed']*1000:.2f} mm")
+        elif val in ("f", "free", "freedrive"):
+            res = run_freedrive_capture(robot, "Move stylus to sand surface")
+            if res is None:
+                return True
+            cfg["z_fixed"] = float(res[2])
+            print(f"Draw Z locked to TCP Z = {cfg['z_fixed']*1000:.2f} mm")
+        elif val == "here":
+            with robot.lock:
+                cfg["z_fixed"] = float(robot.tcp_actual[2])
+            print(f"Draw Z locked to current TCP Z = {cfg['z_fixed']*1000:.2f} mm")
+        elif val == "auto":
+            cfg["z_fixed"] = None
+            print("Draw Z set to corner plane.")
+        else:
+            cfg["z_fixed"] = float(val) / 1000.0
+            print(f"Draw Z set to {cfg['z_fixed']*1000:.2f} mm")
+        if len(parts) >= 3:
+            cfg["z_lift_m"] = max(0.003, float(parts[2]) / 1000.0)
+        save_config(cfg)
+    elif op == "set-z-offset" and len(parts) == 2:
+        cfg["z_offset_m"] = float(parts[1]) / 1000.0
+        save_config(cfg)
+        print(f"Z offset = {cfg['z_offset_m']*1000:+.2f} mm")
+    elif op == "set-lift" and len(parts) == 2:
+        if parts[1].lower() == "jog":
+            ref_z = _reference_draw_z(cfg)
+            res = run_terminal_jog(robot, f"Jog Z above draw height ({ref_z*1000:.1f} mm), Enter=set lift")
+            if res is not None:
+                lift_m = float(res[2]) - ref_z
+                if lift_m < 0.002:
+                    print(f"Jogged Z ({res[2]*1000:.1f} mm) is not above draw Z ({ref_z*1000:.1f} mm).")
+                else:
+                    cfg["z_lift_m"] = lift_m
+                    save_config(cfg)
+                    print(f"Lift clearance = +{cfg['z_lift_m']*1000:.1f} mm")
+        elif parts[1].lower() in ("f", "free", "freedrive"):
+            ref_z = _reference_draw_z(cfg)
+            res = run_freedrive_capture(robot, f"Move arm above draw height ({ref_z*1000:.1f} mm)")
+            if res is not None:
+                lift_m = float(res[2]) - ref_z
+                if lift_m < 0.002:
+                    print(f"Pose Z ({res[2]*1000:.1f} mm) is not above draw Z ({ref_z*1000:.1f} mm).")
+                else:
+                    cfg["z_lift_m"] = lift_m
+                    save_config(cfg)
+                    print(f"Lift clearance = +{cfg['z_lift_m']*1000:.1f} mm")
+        else:
+            cfg["z_lift_m"] = max(0.003, float(parts[1]) / 1000.0)
+            save_config(cfg)
+            print(f"Lift clearance = +{cfg['z_lift_m']*1000:.1f} mm")
+    elif op == "set-margin" and len(parts) == 2:
+        cfg["margin_m"] = max(0.0, float(parts[1]) / 1000.0)
+        save_config(cfg)
+        print(f"Margin = {cfg['margin_m']*1000:.1f} mm")
+    elif op == "set-speed" and len(parts) >= 2:
+        cfg["draw_speed_mps"] = max(0.005, min(0.22, float(parts[1]) / 1000.0))
+        if len(parts) >= 3:
+            cfg["travel_speed_mps"] = max(0.010, min(0.22, float(parts[2]) / 1000.0))
+        save_config(cfg)
+        print(f"Speed: draw={cfg['draw_speed_mps']*1000:.0f} mm/s, travel={cfg['travel_speed_mps']*1000:.0f} mm/s")
+    elif op == "set-smooth":
+        if len(parts) == 2:
+            apply_smooth_setting(cfg, parts[1])
+        else:
+            print("Usage: set-smooth <soft|balanced|crisp>")
+    elif op == "set-blend" and len(parts) == 2:
+        apply_blend_mm(cfg, parts[1])
+    elif op == "set-accel" and len(parts) == 2:
+        apply_accel_val(cfg, parts[1])
+    elif op == "set-home":
+        arg = parts[1].lower() if len(parts) >= 2 else ""
+        if arg == "clear":
+            cfg["home_pose"] = None
+            save_config(cfg)
+            print("Home position cleared.")
+        elif arg == "here":
+            with robot.lock:
+                cfg["home_pose"] = [float(x) for x in robot.tcp_actual]
+            save_config(cfg)
+            hp = cfg["home_pose"]
+            print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+        elif arg == "jog":
+            res = run_terminal_jog(robot, "Jog to HOME position (Enter=save)")
+            if res is not None:
+                cfg["home_pose"] = [float(x) for x in res]
+                save_config(cfg)
+                hp = cfg["home_pose"]
+                print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+        elif arg in ("f", "free", "freedrive"):
+            res = run_freedrive_capture(robot, "Move arm by hand to HOME position")
+            if res is not None:
+                cfg["home_pose"] = [float(x) for x in res]
+                save_config(cfg)
+                hp = cfg["home_pose"]
+                print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+        elif not arg:
+            ans = input("Set HOME — [Enter]=live TCP, 'j'=jog, 'f'=freedrive, 'clear'=disable, 'c'=cancel: ").strip().lower()
+            if ans == "c":
+                return True
+            if ans == "clear":
+                cfg["home_pose"] = None
+                save_config(cfg)
+                print("Home position cleared.")
+            elif ans == "j":
+                res = run_terminal_jog(robot, "Jog to HOME position (Enter=save)")
+                if res is not None:
+                    cfg["home_pose"] = [float(x) for x in res]
+                    save_config(cfg)
+                    hp = cfg["home_pose"]
+                    print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+            elif ans in ("f", "free", "freedrive"):
+                res = run_freedrive_capture(robot, "Move arm by hand to HOME position")
+                if res is not None:
+                    cfg["home_pose"] = [float(x) for x in res]
+                    save_config(cfg)
+                    hp = cfg["home_pose"]
+                    print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+            else:
+                with robot.lock:
+                    cfg["home_pose"] = [float(x) for x in robot.tcp_actual]
+                save_config(cfg)
+                hp = cfg["home_pose"]
+                print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
+        else:
+            print("Usage: set-home [jog|free|here|clear]")
+    elif op == "auto-home" and len(parts) == 2:
+        val = parts[1].lower()
+        if val in ("on", "true", "1", "yes"):
+            cfg["auto_home"] = True
+        elif val in ("off", "false", "0", "no"):
+            cfg["auto_home"] = False
+        else:
+            print("Usage: auto-home <on|off>")
+            return True
+        save_config(cfg)
+        print(f"Auto-home after drawing: {'ON' if cfg['auto_home'] else 'OFF'}")
+    elif op == "home":
+        cmd_home(robot, cfg)
+    elif op in ("save-pos", "set-pos", "save-waypoint", "wp-save"):
+        cmd_save_position(robot, cfg, parts)
+    elif op in ("move", "moveto", "wp") and len(parts) >= 2:
+        spd_arg = float(parts[2]) if len(parts) >= 3 else None
+        cmd_move_position(robot, cfg, parts[1], speed_mm_s=spd_arg)
+    elif op in ("positions", "waypoints", "pos-list"):
+        cmd_list_positions(cfg)
+    elif op in ("del-pos", "rm-pos") and len(parts) == 2:
+        pname = _sanitize_pos_name(parts[1])
+        if pname in (cfg.get("positions") or {}):
+            del cfg["positions"][pname]
+            save_config(cfg)
+            print(f"Deleted waypoint '{pname}'.")
+        else:
+            print(f"Waypoint '{parts[1]}' not found.")
+    elif op == "rotate" and len(parts) == 2:
+        try:
+            deg = int(parts[1]) % 360
+            if deg not in (0, 90, 180, 270):
+                raise ValueError
+            cfg["rotate_deg"] = deg
+            save_config(cfg)
+            print(f"Board rotation set to {deg}°.")
+        except ValueError:
+            print("Usage: rotate <0|90|180|270>")
+    elif op == "mirror" and len(parts) == 2:
+        val = parts[1].lower()
+        if val in ("on", "true", "1", "yes"):
+            cfg["mirror"] = True
+        elif val in ("off", "false", "0", "no"):
+            cfg["mirror"] = False
+        else:
+            print("Usage: mirror <on|off>")
+            return True
+        save_config(cfg)
+        print(f"Board mirror: {'ON' if cfg['mirror'] else 'OFF'}")
+    elif op == "list":
+        print("\nAvailable patterns:")
+        for k, (desc, _) in sp.PATTERNS.items():
+            print(f"  {k:<12} {desc}")
+        print("  text:<msg>   Cursive calligraphy text")
+        print("  file:<path>  Custom normalized [0..1] strokes JSON")
+        items = list_routines()
+        print("\nSaved routines (run with 'run <name>' or 'draw <name>'):")
+        if not items:
+            print("  (none yet — create one with 'routine new <name>')")
+        else:
+            for rname, cnt in items:
+                print(f"  {rname:<12} ({cnt} step(s))")
+        cmd_list_positions(cfg)
+    elif op == "preview" and len(parts) >= 2:
+        if parts[1].lower() in ("write", "calligraphy") and len(parts) >= 3:
+            cmd_write(robot, cfg, raw.split(None, 2)[2], preview_only=True)
+        else:
+            cmd_preview(cfg, raw.split(None, 1)[1])
+    elif op == "draw" and len(parts) >= 2:
+        target = raw.split(None, 1)[1].strip()
+        if (
+            target not in sp.PATTERNS
+            and not target.startswith(("text:", "file:"))
+            and _sanitize_routine_name(target) == target
+            and os.path.exists(routine_path(target))
+        ):
+            cmd_routine_run(robot, cfg, target)
+        else:
+            cmd_draw(robot, cfg, target)
+    elif op in ("write", "calligraphy"):
+        inline_txt = raw.split(None, 1)[1] if len(parts) >= 2 else ""
+        cmd_write(robot, cfg, inline_txt, preview_only=False)
+    elif op == "goto" and len(parts) == 2:
+        cmd_goto(robot, cfg, parts[1].lower())
+    elif op == "io":
+        cmd_io(robot)
+    elif op in ("handshake", "sync", "signal", "next"):
+        cmd_handshake(robot)
+    elif op in ("send-signal", "send", "set-do", "do"):
+        cmd_send_signal(robot, parts)
+    elif op in ("wait-signal", "wait-in", "wait-di", "recv", "receive-signal"):
+        cmd_wait_signal(robot, parts)
+    elif op in ("wait", "sleep") and len(parts) == 2:
+        execute_step(robot, cfg, raw, auto_confirm=True)
+    elif op in ("routine", "seq"):
+        sub = parts[1].lower() if len(parts) >= 2 else "list"
+        if sub in ("list", "ls"):
+            items = list_routines()
+            if not items:
+                print("No saved routines yet. Run 'routine new <name>' to create one.")
+            else:
+                print("\nSaved routines:")
+                for rname, cnt in items:
+                    print(f"  {rname:<20} ({cnt} steps)")
+        elif sub in ("new", "edit", "create") and len(parts) >= 3:
+            cmd_routine_edit(parts[2])
+        elif sub == "add" and len(parts) >= 4:
+            rname = _sanitize_routine_name(parts[2])
+            step_txt = raw.split(None, 3)[3]
+            existing = load_routine(rname) if os.path.exists(routine_path(rname)) else []
+            existing.append(step_txt)
+            save_routine(rname, existing)
+            print(f"Added to '{rname}' (#{len(existing)}): {step_txt}")
+        elif sub == "show" and len(parts) >= 3:
+            try:
+                print_routine_steps(parts[2], load_routine(parts[2]))
+            except FileNotFoundError:
+                print(f"Routine '{parts[2]}' not found.")
+        elif sub in ("delete", "del", "rm") and len(parts) >= 3:
+            try:
+                p = routine_path(parts[2])
+                os.remove(p)
+                print(f"Deleted routine '{parts[2]}'.")
+            except FileNotFoundError:
+                print(f"Routine '{parts[2]}' not found.")
+        elif sub == "run" and len(parts) >= 3:
+            loops_arg = parts[3] if len(parts) >= 4 else "1"
+            cmd_routine_run(robot, cfg, parts[2], loops_arg=loops_arg)
+        else:
+            print("Usage: routine <new|edit|add|show|list|delete|run> <name> ...")
+    elif op == "routines":
+        items = list_routines()
+        if not items:
+            print("No saved routines yet. Run 'routine new <name>' to create one.")
+        else:
+            for rname, cnt in items:
+                print(f"  {rname:<20} ({cnt} steps)")
+    elif op == "run" and len(parts) >= 2:
+        loops_arg = parts[2] if len(parts) >= 3 else "1"
+        cmd_routine_run(robot, cfg, parts[1], loops_arg=loops_arg)
+    elif op in ("loop", "repeat", "for"):
+        try:
+            parsed = _parse_loop_header(raw)
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            return True
+        if parsed and parsed[0] == "inline" and parsed[2]:
+            cnt, sub_cmd = parsed[1], parsed[2]
+            nodes = [("loop", cnt, [("step", sub_cmd)])]
+            execute_routine_nodes(robot, cfg, nodes, "CLI", auto_confirm=True)
+        else:
+            print("Usage: loop <cmd>  or  repeat <N> <cmd>  (use multi-line 'loop'..'end' inside 'routine new <name>')")
+    elif op == "reconnect":
+        ok = robot.start_bridge()
+        print("Bridge listening on 50002/50003!" if ok else f"Still failed: {robot.bridge_error}")
+    elif op == "stop":
+        robot.send_stop()
+        print("Sent stopl(1.5).")
+    else:
+        print("Unknown command or missing argument. Type 'help'.")
+
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="UR5e Japanese Sand Art Terminal CLI")
     parser.add_argument("--ip", default=DEFAULT_IP, help=f"UR5e IPv4 address (default: {DEFAULT_IP})")
@@ -2074,338 +2415,8 @@ def main() -> int:
                 continue
             if not raw:
                 continue
-            try:
-                parts = shlex.split(raw)
-            except ValueError as exc:
-                print(f"Parse error: {exc}")
-                continue
-            op = parts[0].lower()
-
-            if op in ("quit", "exit", "q"):
+            if not dispatch_command(robot, cfg, raw):
                 break
-            if op in ("help", "?", "commands", "cmds"):
-                print_help(" ".join(parts[1:]) if len(parts) >= 2 else None)
-            elif op == "status":
-                print_status(robot, cfg)
-            elif op == "board":
-                print_board(cfg)
-            elif op == "jog":
-                run_terminal_jog(robot, "Manual WASD/QE Jog")
-            elif op in ("free", "freedrive"):
-                run_freedrive_capture(robot, "Free movement (hand-guiding)")
-            elif op == "calibrate":
-                cmd_calibrate(robot, cfg)
-            elif op in ("set-corner", "edit-corner") and len(parts) == 2:
-                key = normalize_corner_key(parts[1])
-                if key is None:
-                    print("Usage: set-corner <1|2|bl|tr>")
-                    continue
-                label = "Corner 1 (BL)" if key == "bl" else "Corner 2 (TR)"
-                pose = capture_pose_prompt(robot, label, cfg["corners"][key])
-                if pose is not None:
-                    cfg["corners"][key] = pose
-                    if key == "bl" or cfg.get("orientation") is None:
-                        cfg["orientation"] = pose[3:6]
-                    cfg["calibrated"] = True
-                    save_config(cfg)
-                    print(f"Updated {label}: ({pose[0]*1000:+.1f}, {pose[1]*1000:+.1f}, {pose[2]*1000:+.1f} mm)")
-            elif op == "set-z":
-                if len(parts) == 1:
-                    _edit_z_settings(robot, cfg)
-                    save_config(cfg)
-                    continue
-                val = parts[1].lower()
-                if val == "jog":
-                    res = run_terminal_jog(robot, "Jog Z to sand surface (Q/E up/down, Enter=set draw Z)")
-                    if res is None:
-                        continue
-                    cfg["z_fixed"] = float(res[2])
-                    print(f"Draw Z locked to jogged TCP Z = {cfg['z_fixed']*1000:.2f} mm")
-                elif val in ("f", "free", "freedrive"):
-                    res = run_freedrive_capture(robot, "Move stylus to sand surface")
-                    if res is None:
-                        continue
-                    cfg["z_fixed"] = float(res[2])
-                    print(f"Draw Z locked to TCP Z = {cfg['z_fixed']*1000:.2f} mm")
-                elif val == "here":
-                    with robot.lock:
-                        cfg["z_fixed"] = float(robot.tcp_actual[2])
-                    print(f"Draw Z locked to current TCP Z = {cfg['z_fixed']*1000:.2f} mm")
-                elif val == "auto":
-                    cfg["z_fixed"] = None
-                    print("Draw Z set to corner plane.")
-                else:
-                    cfg["z_fixed"] = float(val) / 1000.0
-                    print(f"Draw Z set to {cfg['z_fixed']*1000:.2f} mm")
-                if len(parts) >= 3:
-                    cfg["z_lift_m"] = max(0.003, float(parts[2]) / 1000.0)
-                save_config(cfg)
-            elif op == "set-z-offset" and len(parts) == 2:
-                cfg["z_offset_m"] = float(parts[1]) / 1000.0
-                save_config(cfg)
-                print(f"Z offset = {cfg['z_offset_m']*1000:+.2f} mm")
-            elif op == "set-lift" and len(parts) == 2:
-                if parts[1].lower() == "jog":
-                    ref_z = _reference_draw_z(cfg)
-                    res = run_terminal_jog(robot, f"Jog Z above draw height ({ref_z*1000:.1f} mm), Enter=set lift")
-                    if res is not None:
-                        lift_m = float(res[2]) - ref_z
-                        if lift_m < 0.002:
-                            print(f"Jogged Z ({res[2]*1000:.1f} mm) is not above draw Z ({ref_z*1000:.1f} mm).")
-                        else:
-                            cfg["z_lift_m"] = lift_m
-                            save_config(cfg)
-                            print(f"Lift clearance = +{cfg['z_lift_m']*1000:.1f} mm")
-                elif parts[1].lower() in ("f", "free", "freedrive"):
-                    ref_z = _reference_draw_z(cfg)
-                    res = run_freedrive_capture(robot, f"Move arm above draw height ({ref_z*1000:.1f} mm)")
-                    if res is not None:
-                        lift_m = float(res[2]) - ref_z
-                        if lift_m < 0.002:
-                            print(f"Pose Z ({res[2]*1000:.1f} mm) is not above draw Z ({ref_z*1000:.1f} mm).")
-                        else:
-                            cfg["z_lift_m"] = lift_m
-                            save_config(cfg)
-                            print(f"Lift clearance = +{cfg['z_lift_m']*1000:.1f} mm")
-                else:
-                    cfg["z_lift_m"] = max(0.003, float(parts[1]) / 1000.0)
-                    save_config(cfg)
-                    print(f"Lift clearance = +{cfg['z_lift_m']*1000:.1f} mm")
-            elif op == "set-margin" and len(parts) == 2:
-                cfg["margin_m"] = max(0.0, float(parts[1]) / 1000.0)
-                save_config(cfg)
-                print(f"Margin = {cfg['margin_m']*1000:.1f} mm")
-            elif op == "set-speed" and len(parts) >= 2:
-                cfg["draw_speed_mps"] = max(0.005, min(0.22, float(parts[1]) / 1000.0))
-                if len(parts) >= 3:
-                    cfg["travel_speed_mps"] = max(0.010, min(0.22, float(parts[2]) / 1000.0))
-                save_config(cfg)
-                print(f"Speed: draw={cfg['draw_speed_mps']*1000:.0f} mm/s, travel={cfg['travel_speed_mps']*1000:.0f} mm/s")
-            elif op == "set-smooth":
-                if len(parts) == 2:
-                    apply_smooth_setting(cfg, parts[1])
-                else:
-                    print("Usage: set-smooth <soft|balanced|crisp>")
-            elif op == "set-blend" and len(parts) == 2:
-                apply_blend_mm(cfg, parts[1])
-            elif op == "set-accel" and len(parts) == 2:
-                apply_accel_val(cfg, parts[1])
-            elif op == "set-home":
-                arg = parts[1].lower() if len(parts) >= 2 else ""
-                if arg == "clear":
-                    cfg["home_pose"] = None
-                    save_config(cfg)
-                    print("Home position cleared.")
-                elif arg == "here":
-                    with robot.lock:
-                        cfg["home_pose"] = [float(x) for x in robot.tcp_actual]
-                    save_config(cfg)
-                    hp = cfg["home_pose"]
-                    print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
-                elif arg == "jog":
-                    res = run_terminal_jog(robot, "Jog to HOME position (Enter=save)")
-                    if res is not None:
-                        cfg["home_pose"] = [float(x) for x in res]
-                        save_config(cfg)
-                        hp = cfg["home_pose"]
-                        print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
-                elif arg in ("f", "free", "freedrive"):
-                    res = run_freedrive_capture(robot, "Move arm by hand to HOME position")
-                    if res is not None:
-                        cfg["home_pose"] = [float(x) for x in res]
-                        save_config(cfg)
-                        hp = cfg["home_pose"]
-                        print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
-                elif not arg:
-                    ans = input("Set HOME — [Enter]=live TCP, 'j'=jog, 'f'=freedrive, 'clear'=disable, 'c'=cancel: ").strip().lower()
-                    if ans == "c":
-                        continue
-                    if ans == "clear":
-                        cfg["home_pose"] = None
-                        save_config(cfg)
-                        print("Home position cleared.")
-                    elif ans == "j":
-                        res = run_terminal_jog(robot, "Jog to HOME position (Enter=save)")
-                        if res is not None:
-                            cfg["home_pose"] = [float(x) for x in res]
-                            save_config(cfg)
-                            hp = cfg["home_pose"]
-                            print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
-                    elif ans in ("f", "free", "freedrive"):
-                        res = run_freedrive_capture(robot, "Move arm by hand to HOME position")
-                        if res is not None:
-                            cfg["home_pose"] = [float(x) for x in res]
-                            save_config(cfg)
-                            hp = cfg["home_pose"]
-                            print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
-                    else:
-                        with robot.lock:
-                            cfg["home_pose"] = [float(x) for x in robot.tcp_actual]
-                        save_config(cfg)
-                        hp = cfg["home_pose"]
-                        print(f"Home saved: ({hp[0]*1000:+.1f}, {hp[1]*1000:+.1f}, {hp[2]*1000:+.1f} mm)")
-                else:
-                    print("Usage: set-home [jog|free|here|clear]")
-            elif op == "auto-home" and len(parts) == 2:
-                val = parts[1].lower()
-                if val in ("on", "true", "1", "yes"):
-                    cfg["auto_home"] = True
-                elif val in ("off", "false", "0", "no"):
-                    cfg["auto_home"] = False
-                else:
-                    print("Usage: auto-home <on|off>")
-                    continue
-                save_config(cfg)
-                print(f"Auto-home after drawing: {'ON' if cfg['auto_home'] else 'OFF'}")
-            elif op == "home":
-                cmd_home(robot, cfg)
-            elif op in ("save-pos", "set-pos", "save-waypoint", "wp-save"):
-                cmd_save_position(robot, cfg, parts)
-            elif op in ("move", "moveto", "wp") and len(parts) >= 2:
-                spd_arg = float(parts[2]) if len(parts) >= 3 else None
-                cmd_move_position(robot, cfg, parts[1], speed_mm_s=spd_arg)
-            elif op in ("positions", "waypoints", "pos-list"):
-                cmd_list_positions(cfg)
-            elif op in ("del-pos", "rm-pos") and len(parts) == 2:
-                pname = _sanitize_pos_name(parts[1])
-                if pname in (cfg.get("positions") or {}):
-                    del cfg["positions"][pname]
-                    save_config(cfg)
-                    print(f"Deleted waypoint '{pname}'.")
-                else:
-                    print(f"Waypoint '{parts[1]}' not found.")
-            elif op == "rotate" and len(parts) == 2:
-                try:
-                    deg = int(parts[1]) % 360
-                    if deg not in (0, 90, 180, 270):
-                        raise ValueError
-                    cfg["rotate_deg"] = deg
-                    save_config(cfg)
-                    print(f"Board rotation set to {deg}°.")
-                except ValueError:
-                    print("Usage: rotate <0|90|180|270>")
-            elif op == "mirror" and len(parts) == 2:
-                val = parts[1].lower()
-                if val in ("on", "true", "1", "yes"):
-                    cfg["mirror"] = True
-                elif val in ("off", "false", "0", "no"):
-                    cfg["mirror"] = False
-                else:
-                    print("Usage: mirror <on|off>")
-                    continue
-                save_config(cfg)
-                print(f"Board mirror: {'ON' if cfg['mirror'] else 'OFF'}")
-            elif op == "list":
-                print("\nAvailable patterns:")
-                for k, (desc, _) in sp.PATTERNS.items():
-                    print(f"  {k:<12} {desc}")
-                print("  text:<msg>   Cursive calligraphy text")
-                print("  file:<path>  Custom normalized [0..1] strokes JSON")
-                items = list_routines()
-                print("\nSaved routines (run with 'run <name>' or 'draw <name>'):")
-                if not items:
-                    print("  (none yet — create one with 'routine new <name>')")
-                else:
-                    for rname, cnt in items:
-                        print(f"  {rname:<12} ({cnt} step(s))")
-                cmd_list_positions(cfg)
-            elif op == "preview" and len(parts) >= 2:
-                if parts[1].lower() in ("write", "calligraphy") and len(parts) >= 3:
-                    cmd_write(robot, cfg, raw.split(None, 2)[2], preview_only=True)
-                else:
-                    cmd_preview(cfg, raw.split(None, 1)[1])
-            elif op == "draw" and len(parts) >= 2:
-                target = raw.split(None, 1)[1].strip()
-                if (
-                    target not in sp.PATTERNS
-                    and not target.startswith(("text:", "file:"))
-                    and _sanitize_routine_name(target) == target
-                    and os.path.exists(routine_path(target))
-                ):
-                    cmd_routine_run(robot, cfg, target)
-                else:
-                    cmd_draw(robot, cfg, target)
-            elif op in ("write", "calligraphy"):
-                inline_txt = raw.split(None, 1)[1] if len(parts) >= 2 else ""
-                cmd_write(robot, cfg, inline_txt, preview_only=False)
-            elif op == "goto" and len(parts) == 2:
-                cmd_goto(robot, cfg, parts[1].lower())
-            elif op == "io":
-                cmd_io(robot)
-            elif op in ("handshake", "sync", "signal", "next"):
-                cmd_handshake(robot)
-            elif op in ("send-signal", "send", "set-do", "do"):
-                cmd_send_signal(robot, parts)
-            elif op in ("wait-signal", "wait-in", "wait-di", "recv", "receive-signal"):
-                cmd_wait_signal(robot, parts)
-            elif op in ("wait", "sleep") and len(parts) == 2:
-                execute_step(robot, cfg, raw, auto_confirm=True)
-            elif op in ("routine", "seq"):
-                sub = parts[1].lower() if len(parts) >= 2 else "list"
-                if sub in ("list", "ls"):
-                    items = list_routines()
-                    if not items:
-                        print("No saved routines yet. Run 'routine new <name>' to create one.")
-                    else:
-                        print("\nSaved routines:")
-                        for rname, cnt in items:
-                            print(f"  {rname:<20} ({cnt} steps)")
-                elif sub in ("new", "edit", "create") and len(parts) >= 3:
-                    cmd_routine_edit(parts[2])
-                elif sub == "add" and len(parts) >= 4:
-                    rname = _sanitize_routine_name(parts[2])
-                    step_txt = raw.split(None, 3)[3]
-                    existing = load_routine(rname) if os.path.exists(routine_path(rname)) else []
-                    existing.append(step_txt)
-                    save_routine(rname, existing)
-                    print(f"Added to '{rname}' (#{len(existing)}): {step_txt}")
-                elif sub == "show" and len(parts) >= 3:
-                    try:
-                        print_routine_steps(parts[2], load_routine(parts[2]))
-                    except FileNotFoundError:
-                        print(f"Routine '{parts[2]}' not found.")
-                elif sub in ("delete", "del", "rm") and len(parts) >= 3:
-                    try:
-                        p = routine_path(parts[2])
-                        os.remove(p)
-                        print(f"Deleted routine '{parts[2]}'.")
-                    except FileNotFoundError:
-                        print(f"Routine '{parts[2]}' not found.")
-                elif sub == "run" and len(parts) >= 3:
-                    loops_arg = parts[3] if len(parts) >= 4 else "1"
-                    cmd_routine_run(robot, cfg, parts[2], loops_arg=loops_arg)
-                else:
-                    print("Usage: routine <new|edit|add|show|list|delete|run> <name> ...")
-            elif op == "routines":
-                items = list_routines()
-                if not items:
-                    print("No saved routines yet. Run 'routine new <name>' to create one.")
-                else:
-                    for rname, cnt in items:
-                        print(f"  {rname:<20} ({cnt} steps)")
-            elif op == "run" and len(parts) >= 2:
-                loops_arg = parts[2] if len(parts) >= 3 else "1"
-                cmd_routine_run(robot, cfg, parts[1], loops_arg=loops_arg)
-            elif op in ("loop", "repeat", "for"):
-                try:
-                    parsed = _parse_loop_header(raw)
-                except ValueError as exc:
-                    print(f"Error: {exc}")
-                    continue
-                if parsed and parsed[0] == "inline" and parsed[2]:
-                    cnt, sub_cmd = parsed[1], parsed[2]
-                    nodes = [("loop", cnt, [("step", sub_cmd)])]
-                    execute_routine_nodes(robot, cfg, nodes, "CLI", auto_confirm=True)
-                else:
-                    print("Usage: loop <cmd>  or  repeat <N> <cmd>  (use multi-line 'loop'..'end' inside 'routine new <name>')")
-            elif op == "reconnect":
-                ok = robot.start_bridge()
-                print("Bridge listening on 50002/50003!" if ok else f"Still failed: {robot.bridge_error}")
-            elif op == "stop":
-                robot.send_stop()
-                print("Sent stopl(1.5).")
-            else:
-                print("Unknown command or missing argument. Type 'help'.")
     finally:
         robot.stop()
     return 0
