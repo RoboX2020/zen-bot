@@ -227,6 +227,13 @@ class SandGui:
         self._build_blocks_tab()
         self._build_jog_tab()
 
+        # keyboard jogging: arrows = X/Y, PgUp/PgDn = Z (ignored while typing)
+        self._jog_keys = {"Left": (0, -1), "Right": (0, 1), "Up": (1, 1), "Down": (1, -1),
+                          "Prior": (2, 1), "Next": (2, -1)}
+        self._jog_stop_after = None
+        root.bind("<KeyPress>", self._key_jog_press)
+        root.bind("<KeyRelease>", self._key_jog_release)
+
         bottom = ttk.Frame(root)
         bottom.pack(fill=tk.BOTH, expand=False)
         self.status_var = tk.StringVar(value="starting...")
@@ -497,6 +504,8 @@ class SandGui:
             b.grid(row=r, column=cidx, padx=3, pady=3)
             b.bind("<ButtonPress>", lambda _e, a=axis, s=sign: self.jog_start(a, s))
             b.bind("<ButtonRelease>", lambda _e: self.jog_stop())
+        ttk.Label(jf, text="or arrow keys (X/Y) and PgUp/PgDn (Z) while not typing",
+                  foreground="#666666").grid(row=3, column=0, columnspan=3, pady=(2, 4))
 
         io_f = ttk.LabelFrame(tab, text="Digital inputs (sim only) - drive wait-signal / handshake")
         io_f.pack(fill=tk.X, padx=6, pady=6)
@@ -530,6 +539,32 @@ class SandGui:
 
     def jog_stop(self) -> None:
         self.robot.send_idle()
+
+    _TEXT_WIDGETS = (tk.Entry, tk.Text, tk.Listbox, ttk.Entry, ttk.Spinbox, ttk.Combobox)
+
+    def _key_jog_press(self, event) -> None:
+        if event.keysym not in self._jog_keys or isinstance(event.widget, self._TEXT_WIDGETS):
+            return
+        if self._jog_stop_after is not None:
+            # key auto-repeat while already jogging: cancel the pending stop
+            self.root.after_cancel(self._jog_stop_after)
+            self._jog_stop_after = None
+            return
+        axis, sign = self._jog_keys[event.keysym]
+        self.jog_start(axis, sign)
+
+    def _key_jog_release(self, event) -> None:
+        if event.keysym not in self._jog_keys:
+            return
+        # debounce: X11 sends release+press pairs on auto-repeat, so stop
+        # only if no matching press arrives shortly
+        if self._jog_stop_after is not None:
+            self.root.after_cancel(self._jog_stop_after)
+        self._jog_stop_after = self.root.after(120, self._jog_release_done)
+
+    def _jog_release_done(self) -> None:
+        self._jog_stop_after = None
+        self.jog_stop()
 
     def set_di(self, idx: int, val: int) -> None:
         if hasattr(self.robot, "set_digital_in"):
