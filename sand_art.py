@@ -2027,7 +2027,7 @@ def print_help(topic: str | None = None) -> None:
         print(f"  ({section}) {sig:<30} {desc}{alias_note}")
 
 
-def dispatch_command(robot: SandRobot, cfg: dict, raw: str) -> bool:
+def dispatch_command(robot: SandRobot, cfg: dict, raw: str, auto_confirm: bool = False) -> bool:
     """Parse and execute one command line. Returns False only when the user asked to quit.
 
     Shared by the CLI loop and the GUI console, so both behave identically.
@@ -2282,10 +2282,10 @@ def dispatch_command(robot: SandRobot, cfg: dict, raw: str) -> bool:
         ):
             cmd_routine_run(robot, cfg, target)
         else:
-            cmd_draw(robot, cfg, target)
+            cmd_draw(robot, cfg, target, auto_confirm=auto_confirm)
     elif op in ("write", "calligraphy"):
         inline_txt = raw.split(None, 1)[1] if len(parts) >= 2 else ""
-        cmd_write(robot, cfg, inline_txt, preview_only=False)
+        cmd_write(robot, cfg, inline_txt, preview_only=False, auto_confirm=auto_confirm)
     elif op == "goto" and len(parts) == 2:
         cmd_goto(robot, cfg, parts[1].lower())
     elif op == "io":

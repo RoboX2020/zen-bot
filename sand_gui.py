@@ -144,12 +144,19 @@ class ArmView:
                 c.create_line(*flat, fill="#4da3ff", width=2, dash=(5, 3))
 
         # TCP trail (pen down)
+        # TCP trail (pen down), strokes split at None markers
         trail = app.trail
-        if len(trail) >= 2:
-            flat = []
-            for p in trail:
-                flat.extend(self.project((p[0], p[1], p[2])))
-            c.create_line(*flat, fill="#2e4a34", width=3)
+        seg: list = []
+        for p in list(trail) + [None]:
+            if p is None:
+                if len(seg) >= 2:
+                    flat = []
+                    for sp in seg:
+                        flat.extend(self.project((sp[0], sp[1], sp[2])))
+                    c.create_line(*flat, fill="#2e4a34", width=3)
+                seg = []
+            else:
+                seg.append(p)
 
         # Saved waypoints
         for name, pose in (cfg.get("positions") or {}).items():
@@ -203,6 +210,7 @@ class SandGui:
         self.sim_mode = sim_mode
         self.trail: list = []
         self.preview_paths: list = []  # pen-down polylines for the pattern preview overlay
+        self._pen_was_down = False
         self.cmd_queue: "queue.Queue[str]" = queue.Queue()
         self.out_queue: "queue.Queue[str]" = queue.Queue()
         self.history: list = []
@@ -422,7 +430,7 @@ class SandGui:
         if op in STEP_OPS:
             sand_art.execute_step(self.robot, self.cfg, raw, auto_confirm=True)
             return
-        sand_art.dispatch_command(self.robot, self.cfg, raw)
+        sand_art.dispatch_command(self.robot, self.cfg, raw, auto_confirm=True)
 
     # -- block-run highlighting --------------------------------------------
 
@@ -472,14 +480,20 @@ class SandGui:
                 self.console.delete("1.0", "500.0")
             self.console.configure(state=tk.DISABLED)
 
-        # trail sampling
+        # trail sampling (None markers separate strokes across pen lifts)
         with self.robot.lock:
             tcp = list(self.robot.tcp_actual)
-        if tcp[2] <= self.draw_z() + PEN_DOWN_TOL_M and self.busy.is_set():
-            if not self.trail or math.dist(self.trail[-1][:2], tcp[:2]) > 0.0004:
+        pen_down = tcp[2] <= self.draw_z() + PEN_DOWN_TOL_M and self.busy.is_set()
+        if pen_down:
+            if self.trail and not self._pen_was_down and self.trail[-1] is not None:
+                self.trail.append(None)  # pen lifted since the last point: new stroke
+            if self.trail and self.trail[-1] is None:
                 self.trail.append(tuple(tcp[:3]))
-                if len(self.trail) > MAX_TRAIL_POINTS:
-                    self.trail = self.trail[-MAX_TRAIL_POINTS // 2:]
+            elif not self.trail or math.dist(self.trail[-1][:2], tcp[:2]) > 0.0004:
+                self.trail.append(tuple(tcp[:3]))
+            if len(self.trail) > MAX_TRAIL_POINTS:
+                self.trail = self.trail[-MAX_TRAIL_POINTS // 2:]
+        self._pen_was_down = pen_down
 
         self._update_status(tcp)
         if self.view is not None:

@@ -283,8 +283,21 @@ class SimView3D:
         except (KeyError, ValueError):
             pass
         if len(self._trail_pts) >= 2:
-            mesh = _trail_ribbon(self._trail_pts)
-            if mesh is not None:
+            # split at None markers (pen lifts) so strokes stay separate
+            strokes: list = []
+            cur: list = []
+            for p in self._trail_pts:
+                if p is None:
+                    if len(cur) >= 2:
+                        strokes.append(cur)
+                    cur = []
+                else:
+                    cur.append(p)
+            if len(cur) >= 2:
+                strokes.append(cur)
+            ribbons = [r for r in (_trail_ribbon(s) for s in strokes) if r is not None]
+            if ribbons:
+                mesh = ribbons[0] if len(ribbons) == 1 else trimesh.util.concatenate(ribbons)
                 self.scene.add_geometry(mesh, node_name="trail_node", geom_name="trail")
         self._trail_last_build = time.monotonic()
 
