@@ -53,7 +53,7 @@ py -3 sand_gui.py
 
 (on mac: `python3 -m pip install trimesh "pyglet<2" numpy` then `python3 sand_gui.py`.)
 
-the gui opens a control panel with every command from the cli as a button, a block-coding tab for building routines out of steps (draw, write, move, io, loops), a jog pad (hold the buttons, or use the arrow keys + pgup/pgdn), and a console that runs any typed command. the 3d window shows the official ur5e model doing exactly what the robot would do, including the sand trail as it draws. drag to orbit, scroll to zoom, right-drag to pan.
+the gui opens a control panel with every command from the cli as a button, a block-coding tab for building routines out of steps (draw, write, move, io, loops) that highlights the running step, and a pattern preview that overlays the draw path on the board before you run it, a jog pad (hold the buttons, or use the arrow keys + pgup/pgdn), and a console that runs any typed command. the 3d window shows the official ur5e model doing exactly what the robot would do, including the sand trail as it draws. drag to orbit, scroll to zoom, right-drag to pan.
 
 point it at the real robot instead with `py -3 sand_gui.py --ip 192.168.1.103`. if those aren't installed the gui still works, just with a simple wireframe view instead of the 3d model.
 

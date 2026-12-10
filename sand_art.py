@@ -31,6 +31,10 @@ DEFAULT_IP = "192.168.1.103"
 DASHBOARD_PORT = 29999
 REALTIME_PORT = 30003
 EXTCTRL_PORT = 50002
+
+# Optional progress hook for GUIs: called with the 1-based source line number
+# before each routine step executes (loop headers fire once per iteration).
+ROUTINE_STEP_CB = None
 MOTION_PORT = 50003
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1566,20 +1570,20 @@ def compile_routine_tree(steps: List[str]) -> List[tuple]:
         parsed = _parse_loop_header(s)
         cur_list = stack[-1][1] if stack else root
         if parsed is None:
-            cur_list.append(("step", s))
+            cur_list.append(("step", s, idx))
             continue
         kind, cnt, inline_cmd = parsed
         if kind == "block":
             stack.append((cnt, [], idx))
         elif kind == "inline":
             assert inline_cmd is not None
-            cur_list.append(("loop", cnt, [("step", inline_cmd)]))
+            cur_list.append(("loop", cnt, [("step", inline_cmd, idx)], idx))
         elif kind == "end":
             if not stack:
                 raise ValueError(f"Unexpected 'end' at step #{idx} with no open loop/repeat.")
-            done_cnt, body, _start_ln = stack.pop()
+            done_cnt, body, start_ln = stack.pop()
             parent = stack[-1][1] if stack else root
-            parent.append(("loop", done_cnt, body))
+            parent.append(("loop", done_cnt, body, start_ln))
 
     if stack:
         cnt, _body, start_ln = stack[-1]
@@ -1611,6 +1615,15 @@ def print_routine_steps(name: str, steps: List[str]) -> None:
         print(f"  [!] Syntax note: {exc}")
 
 
+def _routine_progress(line) -> None:
+    """Notify the optional GUI progress hook (never let it break execution)."""
+    if ROUTINE_STEP_CB is not None:
+        try:
+            ROUTINE_STEP_CB(line)
+        except Exception:
+            pass
+
+
 def execute_routine_nodes(
     robot: SandRobot,
     cfg: dict,
@@ -1622,11 +1635,13 @@ def execute_routine_nodes(
         ntype = node[0]
         if ntype == "step":
             raw_cmd = node[1]
+            _routine_progress(node[2] if len(node) > 2 else None)
             print(f"\n[{tag}] {raw_cmd}")
             if not execute_step(robot, cfg, raw_cmd, auto_confirm=auto_confirm):
                 return False
         elif ntype == "loop":
             cnt, body = node[1], node[2]
+            header_line = node[3] if len(node) > 3 else None
             if not body:
                 print("[!] Empty loop block skipped.")
                 continue
@@ -1634,6 +1649,7 @@ def execute_routine_nodes(
             try:
                 while cnt is None or it < cnt:
                     it += 1
+                    _routine_progress(header_line)
                     loop_lbl = f"∞ #{it}" if cnt is None else f"{it}/{cnt}"
                     sub_tag = f"{tag} | Loop {loop_lbl}"
                     if not execute_routine_nodes(robot, cfg, body, sub_tag, auto_confirm=auto_confirm):

@@ -44,11 +44,12 @@ _TCP_COLOR = [0.94, 0.51, 0.33, 1.0]
 _WP_COLOR = [0.30, 0.64, 1.00, 1.0]
 _HOME_COLOR = [1.00, 0.82, 0.40, 1.0]
 _TRAIL_COLOR = [0.18, 0.29, 0.20, 1.0]
+_PREVIEW_COLOR = [0.30, 0.64, 1.00, 1.0]
 _TRAIL_BATCH_S = 0.4
 _TRAIL_WIDTH_M = 0.0025
 
 
-def _trail_ribbon(points):
+def _trail_ribbon(points, width: float = _TRAIL_WIDTH_M, color=None):
     """Turn a polyline into a flat ribbon mesh (sand grooves read as solid strokes)."""
     pts = np.asarray(points, dtype=float)
     if len(pts) < 2:
@@ -64,7 +65,7 @@ def _trail_ribbon(points):
     perp = np.zeros_like(d)
     perp[:, 0] = -d[:, 1] / length
     perp[:, 1] = d[:, 0] / length
-    perp *= _TRAIL_WIDTH_M / 2.0
+    perp *= width / 2.0
     z = 0.0012  # lift just above the sand surface to avoid z-fighting
     v = np.empty((len(p1), 4, 3))
     v[:, 0] = p1 + perp
@@ -77,7 +78,7 @@ def _trail_ribbon(points):
     faces = np.stack([np.column_stack([idx, idx + 1, idx + 2]),
                       np.column_stack([idx + 1, idx + 3, idx + 2])], axis=1).reshape(-1, 3)
     mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-    mesh.visual.face_colors = (np.array(_TRAIL_COLOR) * 255).astype(np.uint8)
+    mesh.visual.face_colors = (np.array(color if color is not None else _TRAIL_COLOR) * 255).astype(np.uint8)
     return mesh
 
 
@@ -200,6 +201,7 @@ class SimView3D:
         self._trail_pts: list = []
         self._trail_last_build = 0.0
         self._wp_sig = None
+        self._preview_sig = None
 
     def _set_camera(self, eye, center) -> None:
         """Place the camera at eye looking at center, Z-up (OpenGL convention)."""
@@ -230,6 +232,20 @@ class SimView3D:
                     self.scene.graph.update(frame_to=link, matrix=T @ self._vis_origin[link])
             if _TCP_LINK in world:
                 self.scene.graph.update(frame_to="tcp_marker", matrix=world[_TCP_LINK])
+
+        # Pattern preview overlay, rebuilt when the GUI sets a new path list
+        paths = getattr(app, "preview_paths", [])
+        sig = id(paths)
+        if sig != self._preview_sig:
+            self._preview_sig = sig
+            try:
+                self.scene.delete_geometry("preview")
+            except (KeyError, ValueError):
+                pass
+            ribbons = [r for r in (_trail_ribbon(p, width=0.002, color=_PREVIEW_COLOR) for p in paths) if r is not None]
+            if ribbons:
+                mesh = ribbons[0] if len(ribbons) == 1 else trimesh.util.concatenate(ribbons)
+                self.scene.add_geometry(mesh, node_name="preview_node", geom_name="preview")
 
         # TCP trail (pen down), rebuilt in batches as it grows
         trail = app.trail

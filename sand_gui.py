@@ -135,6 +135,14 @@ class ArmView:
             mpts = [self.project(p) for p in mrect]
             c.create_polygon(*[v for p in mpts for v in p], outline="#a98a5f", width=1, dash=(3, 3))
 
+        # Pattern preview overlay (pen-down polylines, dashed blue)
+        for path in getattr(app, "preview_paths", []):
+            flat = []
+            for p in path:
+                flat.extend(self.project((p[0], p[1], p[2])))
+            if len(flat) >= 4:
+                c.create_line(*flat, fill="#4da3ff", width=2, dash=(5, 3))
+
         # TCP trail (pen down)
         trail = app.trail
         if len(trail) >= 2:
@@ -194,12 +202,14 @@ class SandGui:
         self.cfg = cfg
         self.sim_mode = sim_mode
         self.trail: list = []
+        self.preview_paths: list = []  # pen-down polylines for the pattern preview overlay
         self.cmd_queue: "queue.Queue[str]" = queue.Queue()
         self.out_queue: "queue.Queue[str]" = queue.Queue()
         self.history: list = []
         self.hist_idx = 0
         self.busy = threading.Event()
         self.stop_flag = threading.Event()
+        self._running_routine = None  # name of the routine currently running
 
         root.title("Zen Bot - UR5e Sand Art" + (" (SIM)" if sim_mode else ""))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -280,9 +290,41 @@ class SandGui:
         else:
             print(f"Backend: REAL robot at {robot.ip} - the arm view mirrors its live joints.")
 
+        sand_art.ROUTINE_STEP_CB = self._routine_step_cb
         self.root.after(40, self._ui_tick)
 
-    # -- view ---------------------------------------------------------------
+    # -- pattern preview overlay -------------------------------------------
+
+    def preview_pattern(self) -> None:
+        """Console preview plus a path overlay of the pattern on the board view."""
+        pat = self.pattern_var.get().strip()
+        if not pat:
+            return
+        res = sand_art.cmd_preview(self.cfg, pat)
+        if res:
+            self.set_preview(res[2])
+
+    def draw_pattern(self) -> None:
+        self.preview_paths = []
+        self.enqueue_command(f"draw {self.pattern_var.get()}")
+
+    def set_preview(self, wps) -> None:
+        """Split waypoints into pen-down polylines for the view overlay."""
+        paths = []
+        cur: list = []
+        z_thresh = self.draw_z() + PEN_DOWN_TOL_M
+        for wp in wps or []:
+            if wp[2] <= z_thresh:
+                cur.append((wp[0], wp[1], wp[2]))
+            else:
+                if len(cur) >= 2:
+                    paths.append(cur)
+                cur = []
+        if len(cur) >= 2:
+            paths.append(cur)
+        self.preview_paths = paths
+        if isinstance(self.view, ArmView):
+            self.view.draw()
 
     def rotate_view(self, deg: float) -> None:
         if isinstance(self.view, ArmView):
@@ -291,6 +333,7 @@ class SandGui:
 
     def clear_trail(self) -> None:
         self.trail.clear()
+        self.preview_paths = []
         if isinstance(self.view, ArmView):
             self.view.draw()
 
@@ -346,6 +389,7 @@ class SandGui:
                 print(f"[!] Error running '{raw}': {exc}")
             finally:
                 self.busy.clear()
+                self.root.after(0, self._clear_run_highlight)
 
     def _route_command(self, raw: str) -> None:
         try:
@@ -372,12 +416,35 @@ class SandGui:
             if not name:
                 print("Usage: run <name> [N|loop]")
                 return
+            self._running_routine = name
             sand_art.cmd_routine_run(self.robot, self.cfg, name, loops_arg=loops, skip_confirm=True)
             return
         if op in STEP_OPS:
             sand_art.execute_step(self.robot, self.cfg, raw, auto_confirm=True)
             return
         sand_art.dispatch_command(self.robot, self.cfg, raw)
+
+    # -- block-run highlighting --------------------------------------------
+
+    def _routine_step_cb(self, line_idx) -> None:
+        # called from the worker thread; marshal to the UI thread
+        self.root.after(0, lambda: self._highlight_step(line_idx))
+
+    def _highlight_step(self, line_idx) -> None:
+        if not self._running_routine or self._running_routine != self.block_routine_name.get():
+            return
+        self._reset_step_highlight()
+        if isinstance(line_idx, int) and 1 <= line_idx <= self.steps_list.size():
+            self.steps_list.itemconfigure(line_idx - 1, background="#4a5d23", foreground="#ffffff")
+            self.steps_list.see(line_idx - 1)
+
+    def _reset_step_highlight(self) -> None:
+        for i in range(self.steps_list.size()):
+            self.steps_list.itemconfigure(i, background="#14202a", foreground="#d8ecf5")
+
+    def _clear_run_highlight(self) -> None:
+        self._running_routine = None
+        self._reset_step_highlight()
 
     # -- UI tick --------------------------------------------------------------
 
@@ -462,8 +529,8 @@ class SandGui:
         self.pattern_var.set(names[0] if names else "")
         ttk.Combobox(pf, textvariable=self.pattern_var, values=names + ["text:<msg>"],
                      state="normal", width=24).pack(side=tk.LEFT, padx=4, pady=4)
-        ttk.Button(pf, text="Preview", command=lambda: self.enqueue_command(f"preview {self.pattern_var.get()}")).pack(side=tk.LEFT, padx=2)
-        ttk.Button(pf, text="Draw", command=lambda: self.enqueue_command(f"draw {self.pattern_var.get()}")).pack(side=tk.LEFT, padx=2)
+        ttk.Button(pf, text="Preview", command=self.preview_pattern).pack(side=tk.LEFT, padx=2)
+        ttk.Button(pf, text="Draw", command=self.draw_pattern).pack(side=tk.LEFT, padx=2)
 
         for section, rows in sand_art.COMMAND_SECTIONS:
             sf = ttk.LabelFrame(inner, text=section)
